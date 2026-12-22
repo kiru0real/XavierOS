@@ -21,6 +21,10 @@ mod desktop;
 mod pci;
 mod virtio_blk;
 mod graphics;
+mod apic;
+mod drivers;
+mod virtio_net;
+mod async_io;
 
 use memory::MemoryStats;
 use core::arch::asm;
@@ -43,8 +47,26 @@ const LIMINE_COMMON_MAGIC: [u64; 2] = [
 static mut LIMINE_BASE_REVISION: [u64; 3] = [
     0xF956_2B2D_5C95_A6C8,
     0x6A7B_3849_4453_6BDC,
-    3,
+    4,
 ];
+
+/// Return the base revision actually selected by Limine, but only when the
+/// requested revision was accepted. Limine replaces word 1 with the loaded
+/// revision and sets word 2 to zero on success.
+pub(crate) fn limine_base_revision() -> Option<u64> {
+    let tag = core::ptr::addr_of!(LIMINE_BASE_REVISION).cast::<u64>();
+    let first = unsafe { read_volatile(tag) };
+    let loaded = unsafe { read_volatile(tag.add(1)) };
+    let status = unsafe { read_volatile(tag.add(2)) };
+    if first != 0xF956_2B2D_5C95_A6C8
+        || loaded == 0x6A7B_3849_4453_6BDC
+        || status != 0
+    {
+        None
+    } else {
+        Some(loaded)
+    }
+}
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -113,6 +135,12 @@ static LIMINE_REQUESTS_END: [u64; 2] = [
 pub extern "C" fn _start() -> ! {
     unsafe { asm!("cli", options(nomem, nostack)); }
     serial_init();
+    serial_write("Limine base revision: ");
+    match limine_base_revision() {
+        Some(revision) => serial_write_u64(revision),
+        None => serial_write("REQUEST NOT ACCEPTED"),
+    }
+    serial_write("\r\n");
     interrupts::initialize();
     interrupts::initialize_hardware();
     let mouse_ready = interrupts::initialize_ps2_mouse();
@@ -121,7 +149,7 @@ pub extern "C" fn _start() -> ! {
     } else {
         "PS/2 mouse unavailable; desktop keyboard navigation remains enabled.\r\n"
     });
-    serial_write("\r\nXavierOS v0.2.5\r\n");
+    serial_write("\r\nXavierOS v0.2.6\r\n");
     klog::log(klog::Level::Info, "kernel entry reached");
     serial_write("Rust x86_64 kernel entered.\r\n");
     serial_write("Requesting Limine framebuffer...\r\n");
@@ -147,6 +175,17 @@ pub extern "C" fn _start() -> ! {
 
     let framebuffer = unsafe { read_volatile(framebuffer_ptr) };
     serial_write("Limine framebuffer response received.\r\n");
+    serial_write("Framebuffer mode: ");
+    serial_write_u64(framebuffer.width);
+    serial_write("x");
+    serial_write_u64(framebuffer.height);
+    serial_write("x");
+    serial_write_u64(framebuffer.bpp as u64);
+    serial_write(" pitch=");
+    serial_write_u64(framebuffer.pitch);
+    serial_write(" memory-model=");
+    serial_write_u64(framebuffer.memory_model as u64);
+    serial_write("\r\n");
 
     serial_write("Reading Limine memory map...\r\n");
     let memory_summary: Option<(MemoryStats, bool)> = match memory::initialize() {
@@ -222,35 +261,65 @@ pub extern "C" fn _start() -> ! {
         None => serial_write("WARNING: Heap initialization skipped because memory manager is unavailable.\r\n"),
     }
 
+    drivers::initialize();
+    drivers::set_state("XAPIC / IOAPIC", drivers::DriverState::Initializing);
+    match apic::initialize() {
+        Ok(stats) => {
+            drivers::set_state("XAPIC / IOAPIC", drivers::DriverState::Active);
+            serial_write("xAPIC / I/O APIC routing active. IOAPIC count: ");
+            serial_write_u64(stats.io_apics as u64);
+            serial_write("; Local APIC ID: ");
+            serial_write_u64(stats.local_apic_id as u64);
+            serial_write(".\r\n");
+            klog::log(klog::Level::Info, "xAPIC and I/O APIC routing initialized");
+        }
+        Err(error) => {
+            drivers::set_state("XAPIC / IOAPIC", drivers::DriverState::Unsupported);
+            serial_write("APIC unavailable; retaining legacy PIC/PIT routing: ");
+            serial_write(error);
+            serial_write("\r\n");
+            klog::log(klog::Level::Warn, "APIC unavailable; legacy PIC fallback active");
+        }
+    }
+
+    drivers::set_state("PCI CONFIGURATION", drivers::DriverState::Initializing);
     match pci::initialize() {
         Ok(stats) => {
             serial_write("PCI bus enumeration complete. Devices found: ");
             serial_write_u64(stats.devices as u64);
             if stats.table_overflow { serial_write(" (DEVICE TABLE FULL)"); }
             serial_write(".\r\n");
+            drivers::set_state("PCI CONFIGURATION", drivers::DriverState::Active);
             klog::log(klog::Level::Info, "PCI bus manager initialized");
         }
         Err(error) => {
             serial_write("WARNING: PCI enumeration failed: ");
             serial_write(error);
             serial_write("\r\n");
+            drivers::set_state("PCI CONFIGURATION", drivers::DriverState::Failed);
             klog::log(klog::Level::Warn, "PCI bus manager initialization failed");
         }
     }
+    drivers::set_state("VIRTIO BLOCK", drivers::DriverState::Initializing);
     match virtio_blk::initialize() {
         Ok(sectors) => {
             serial_write("VirtIO Block ready. Sectors: ");
             serial_write_u64(sectors);
             serial_write(".\r\n");
+            drivers::set_state("VIRTIO BLOCK", drivers::DriverState::Active);
             klog::log(klog::Level::Info, "VirtIO block driver initialized");
         }
         Err(error) => {
             serial_write("VirtIO Block unavailable; ATA PIO fallback will be used if present: ");
             serial_write(error);
             serial_write("\r\n");
+            drivers::set_state("VIRTIO BLOCK", if pci::find(0x1AF4, 0x1042).is_some() {
+                drivers::DriverState::Failed
+            } else { drivers::DriverState::Unsupported });
         }
     }
 
+    drivers::set_state("ATA PIO", drivers::DriverState::Initializing);
     match diskfs::initialize() {
         Ok(info) => {
             klog::log(klog::Level::Info, "writable disk filesystem mounted");
@@ -268,6 +337,20 @@ pub extern "C" fn _start() -> ! {
             serial_write("\r\n");
         }
     }
+    if virtio_blk::is_ready() {
+        // The storage facade is ready through VirtIO; that must not be mistaken
+        // for a successfully probed legacy ATA controller.
+        drivers::set_state("ATA PIO", drivers::DriverState::Unsupported);
+    } else if ata::is_ready() {
+        drivers::set_state("ATA PIO", drivers::DriverState::Active);
+    } else {
+        drivers::set_state("ATA PIO", drivers::DriverState::Failed);
+    }
+    drivers::set_state("DEFERRED I/O", drivers::DriverState::Initializing);
+    drivers::set_state("DEFERRED I/O", if ata::is_ready() {
+        drivers::DriverState::Active
+    } else { drivers::DriverState::Unsupported });
+
     match config::initialize() {
         Ok(true) => serial_write("Persistent XavierOS configuration loaded.\r\n"),
         Ok(false) => serial_write("No saved configuration found; defaults are active.\r\n"),
@@ -289,27 +372,44 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    drivers::set_state("VIRTIO NETWORK", drivers::DriverState::Initializing);
+    drivers::set_state("INTEL E1000", drivers::DriverState::Initializing);
     match net::initialize() {
         Ok(()) => {
-            klog::log(klog::Level::Info, "E1000 network driver ready");
-            serial_write("E1000 network driver initialized.\r\n");
+            if virtio_net::is_ready() {
+                drivers::set_state("VIRTIO NETWORK", drivers::DriverState::Active);
+                drivers::set_state("INTEL E1000", if pci::find_class(0x02, 0x00, None).is_some() {
+                    drivers::DriverState::Discovered
+                } else { drivers::DriverState::Unsupported });
+                klog::log(klog::Level::Info, "VirtIO network driver ready");
+                serial_write("VirtIO Network driver initialized (polled RX/TX queues).\r\n");
+            } else {
+                drivers::set_state("VIRTIO NETWORK", if pci::find(0x1AF4, 0x1041).is_some() {
+                    drivers::DriverState::Failed
+                } else { drivers::DriverState::Unsupported });
+                drivers::set_state("INTEL E1000", if net::is_ready() { drivers::DriverState::Active } else {
+                    drivers::DriverState::Unsupported });
+                klog::log(klog::Level::Info, "E1000 network fallback ready");
+                serial_write("E1000 network driver initialized (fallback).\r\n");
+            }
             let settings = config::current();
             if settings.use_dhcp {
-                serial_write("Saved network mode is DHCP; requesting a lease...\r\n");
-                match net::acquire_dhcp() {
-                    Ok(()) => serial_write("DHCP lease acquired during startup.\r\n"),
-                    Err(error) => {
-                        serial_write("DHCP startup request failed; retaining the QEMU fallback profile: ");
-                        serial_write(error);
-                        serial_write("\r\n");
-                    }
-                }
+                // DHCP waits on the PIT tick counter. Keep boot responsive by
+                // deferring the synchronous exchange until the desktop has
+                // presented its first frame and enabled interrupts.
+                serial_write("Saved network mode is DHCP; lease request deferred until the desktop is visible.\r\n");
             } else {
                 net::use_static_fallback();
                 serial_write("Saved network mode is STATIC; using QEMU fallback profile.\r\n");
             }
         }
         Err(error) => {
+            drivers::set_state("VIRTIO NETWORK", if pci::find(0x1AF4, 0x1041).is_some() {
+                drivers::DriverState::Failed
+            } else { drivers::DriverState::Unsupported });
+            drivers::set_state("INTEL E1000", if pci::find_class(0x02, 0x00, None).is_some() {
+                drivers::DriverState::Failed
+            } else { drivers::DriverState::Unsupported });
             serial_write("Network unavailable: ");
             serial_write(error);
             serial_write("\r\n");
@@ -554,7 +654,7 @@ impl Console {
             fb,
             32,
             height.saturating_sub(27),
-            "XAVIEROS // BUILD 0.2.5 // INTERACTIVE CONSOLE",
+            "XAVIEROS // BUILD 0.2.6 // INTERACTIVE CONSOLE",
             if width >= 640 { 2 } else { 1 },
             rgb(fb, 151, 169, 196),
         );
@@ -801,7 +901,7 @@ fn run_console_window(
 
     let mut console = Console::new(*framebuffer, true);
     console.clear();
-    console.write_line("XAVIEROS INTERACTIVE SHELL V0.2.5");
+    console.write_line("XAVIEROS INTERACTIVE SHELL V0.2.6");
     console.write_line("RUST NO_STD KERNEL | LIMINE | X86_64");
     console.write_line("INITRAMFS: XVRFS V1 | WRITABLE DISK: /DISK");
     console.write_line("TYPE HELP TO SEE AVAILABLE COMMANDS.");
@@ -1184,7 +1284,7 @@ const COMMAND_COMPLETIONS: &[&str] = &[
     "INFO", "IRQ", "KERNEL", "KLOG", "PCI", "DEVICES", "DRIVERS", "GFXINFO", "GFXTEST", "LOGIN", "LOGOUT", "LS", "MEM", "MKDIR", "PASSWD", "PMM", "PWD",
     "REBOOT", "RM", "SELFTEST", "STAT", "SCHEDSTAT", "SYSINFO", "TASKS", "TASKRUN", "TASKTEST", "TIME", "VMSTAT", "VMTEST", "TOUCH", "DF", "UPTIME",
     "TRAP", "USERADD", "USERS", "VERSION", "WHOAMI", "WRITE", "NET", "PING", "REPORT", "SETTINGS", "DESKTOP",
-    "DATE", "DATETIME", "DHCP", "NTP", "TIMEZONE", "NETSTAT", "NETCHECK",
+    "DATE", "DATETIME", "DHCP", "NTP", "TIMEZONE", "NETSTAT", "NETCHECK", "NETINFO", "IRQSTAT", "APICINFO", "IOSTAT", "IOREAD", "IOPOLL",
 ];
 
 fn prefix_matches(candidate: &str, prefix: &[u8]) -> bool {
@@ -1527,7 +1627,7 @@ fn process_command(
             console.write_line("DIAG        - RUN A SYSTEM DIAGNOSTIC");
             console.write_line("ECHO TEXT   - PRINT TEXT");
             console.write_line("HHDM        - SHOW DIRECT-MAP INFORMATION");
-            console.write_line("NET         - SHOW E1000 / IPV4 CONFIGURATION");
+            console.write_line("NET         - SHOW ACTIVE NETWORK BACKEND / IPV4 CONFIGURATION");
             console.write_line("NETSTAT     - SHOW NETWORK FRAME COUNTERS");
             console.write_line("NETCHECK    - CHECK LINK, GATEWAY ARP, AND DNS");
             console.write_line("CONFIG      - SHOW/SET/SAVE PERSISTENT OS SETTINGS");
@@ -1578,7 +1678,15 @@ fn process_command(
             console.write_line("FSINFO      - SHOW INITRAMFS STATISTICS");
             console.write_line("FSTEST      - TEST THE EMBEDDED INITRAMFS");
             console.write_line("IDT         - SHOW IDT / EXCEPTION / IRQ STATUS");
-            console.write_line("IRQ         - SHOW PIC, KEYBOARD IRQ AND TIMER STATUS");
+            console.write_line("IRQ         - SHOW ACTIVE INTERRUPT CONTROLLER MODE");
+            console.write_line("IRQSTAT     - SHOW PIT / APIC INTERRUPT COUNTERS");
+            console.write_line("APICINFO    - SHOW ACPI MADT / LOCAL APIC / IOAPIC STATUS");
+            console.write_line("NETINFO     - SHOW ACTIVE NETWORK BACKEND AND LINK");
+            console.write_line("NETSTAT     - SHOW ETHERNET / TCP / HTTP COUNTERS");
+            console.write_line("IOSTAT      - SHOW DEFERRED BLOCK I/O QUEUE COUNTERS");
+            console.write_line("IOREAD LBA  - QUEUE A READ-ONLY DEFERRED SECTOR REQUEST");
+            console.write_line("IOPOLL ID   - CHECK / COLLECT A DEFERRED I/O REQUEST");
+            console.write_line("DESKTOP APPS: M = NETWORK MONITOR | I = INTERRUPT MONITOR");
             console.write_line("UPTIME      - SHOW PIT TICKS AND KERNEL UPTIME");
             console.write_line("INFO        - SHOW KERNEL INFORMATION");
             console.write_line("MEM         - SHOW MEMORY USAGE");
@@ -1595,7 +1703,7 @@ fn process_command(
             console.write_line("XAVIEROS IS AN EXPERIMENTAL X86_64 OS.");
             console.write_line("KERNEL: RUST NO_STD, BUILT FROM SCRATCH.");
             console.write_line("BOOT: LIMINE | TEST MACHINE: QEMU");
-            console.write_line("PROJECT VERSION: 0.2.5");
+            console.write_line("PROJECT VERSION: 0.2.6");
             console.write_line("DESKTOP PREVIEW: DOCK, APP WINDOWS, AND TERMINAL.");
         }
         "BANNER" => show_banner(console),
@@ -1604,7 +1712,7 @@ fn process_command(
         "DIAG" => run_diagnostics(console, memory_summary),
         "INFO" => {
             console.write_line("KERNEL: XAVIEROS");
-            console.write_line("VERSION: 0.2.5");
+            console.write_line("VERSION: 0.2.6");
             console.write_line("ARCHITECTURE: X86_64");
             console.write_line("BOOTLOADER: LIMINE");
             console.write_line("LANGUAGE: RUST NO_STD");
@@ -1637,8 +1745,13 @@ fn process_command(
         },
         "PMM" => show_pmm(console, memory_summary),
         "HHDM" => show_hhdm(console, memory_summary),
-        "NET" => show_network(console),
+        "NET" | "NETINFO" => show_network(console),
         "NETSTAT" => show_netstat(console),
+        "IRQSTAT" => show_irq_stats(console),
+        "APICINFO" => show_apic_info(console),
+        "IOSTAT" => show_async_io_stats(console),
+        "IOREAD" => command_async_read(console, arguments),
+        "IOPOLL" => command_async_poll(console, arguments),
         "NETCHECK" => show_netcheck(console),
         "CONFIG" | "SETTINGS" => command_config(console, arguments),
         "REPORT" => command_report(console, arguments, memory_summary),
@@ -2094,7 +2207,7 @@ fn process_command(
             unsafe { asm!("ud2", options(nomem, nostack)); }
             halt_forever();
         }
-        "VERSION" => console.write_line("XAVIEROS V0.2.5"),
+        "VERSION" => console.write_line("XAVIEROS V0.2.6"),
         "ECHO" => console.write_line(arguments),
         "SELFTEST" => {
             let mut failed = false;
@@ -2182,6 +2295,30 @@ fn process_command(
             } else {
                 failed = true;
                 console.write_line("VMM SELF-TEST: SKIPPED (VMM UNAVAILABLE)");
+            }
+            match drivers::self_test() {
+                Ok(()) => console.write_line("DRIVER REGISTRY V2 SELF-TEST: PASS"),
+                Err(error) => { failed = true; console.write("DRIVER REGISTRY SELF-TEST: FAIL: "); console.write_line(error); }
+            }
+            match async_io::self_test() {
+                Ok(()) => console.write_line("DEFERRED I/O QUEUE SELF-TEST: PASS"),
+                Err(error) => { failed = true; console.write("DEFERRED I/O SELF-TEST: FAIL: "); console.write_line(error); }
+            }
+            if apic::is_active() {
+                match apic::self_test() {
+                    Ok(()) => console.write_line("XAPIC / IOAPIC SELF-TEST: PASS"),
+                    Err(error) => { failed = true; console.write("APIC SELF-TEST: FAIL: "); console.write_line(error); }
+                }
+            } else {
+                console.write_line("XAPIC / IOAPIC SELF-TEST: SKIPPED (LEGACY PIC FALLBACK)");
+            }
+            if virtio_net::is_ready() {
+                match virtio_net::self_test() {
+                    Ok(()) => console.write_line("VIRTIO NETWORK SELF-TEST: PASS"),
+                    Err(error) => { failed = true; console.write("VIRTIO-NET SELF-TEST: FAIL: "); console.write_line(error); }
+                }
+            } else {
+                console.write_line("VIRTIO NETWORK SELF-TEST: SKIPPED (E1000 FALLBACK OR NO NIC)");
             }
             match task::self_test() {
                 Ok(()) => console.write_line("COOPERATIVE KERNEL THREAD SELF-TEST: PASS"),
@@ -2374,7 +2511,7 @@ fn build_diagnostic_report<'a>(storage: &'a mut [u8]) -> Result<&'a str, &'stati
     let username = users::current_name(&mut name_buffer);
     let (total_tasks, runnable_tasks, switches) = task::stats();
     let _ = writeln!(&mut out, "XavierOS Diagnostic Report");
-    let _ = writeln!(&mut out, "Version: 0.2.5");
+    let _ = writeln!(&mut out, "Version: 0.2.6");
     let _ = writeln!(&mut out, "Session: {} ({})", username, if users::is_admin() { "administrator" } else if users::is_live() { "live" } else { "user" });
     let _ = writeln!(&mut out, "Uptime: {} seconds", interrupts::timer_ticks() / 100);
     let _ = writeln!(&mut out, "IDT: {} | PIC/PIT: {} | Keyboard IRQ: {}", if interrupts::is_initialized() { "ready" } else { "unavailable" }, if interrupts::hardware_is_initialized() { "ready" } else { "unavailable" }, if interrupts::keyboard_is_initialized() { "ready" } else { "unavailable" });
@@ -2452,10 +2589,10 @@ fn show_network(console: &mut Console) {
             console.write("CONFIGURATION: "); console.write_line(if info.dhcp { "DHCP LEASE" } else { "STATIC FALLBACK" });
             console.write_line("PROFILE: QEMU USER NETWORK");
             console.write_line("SUPPORTED: DHCP / ARP / IPV4 / ICMP / DNS A / NTP / TCP HTTP");
-            console.write_line("LIMITS: NO HTTPS/TLS, CHUNKED REQUESTS, TCP REUSE, IPV6, OR E1000 IRQ MODE");
+            console.write_line("LIMITS: NO HTTPS/TLS, CHUNKED REQUESTS, TCP REUSE, IPV6, OR NETWORK DEVICE IRQ MODE");
         }
         None => {
-            console.write_line("NO READY E1000 DEVICE.");
+            console.write_line("NO READY NETWORK DEVICE.");
             console.write_line("RUN WITH THE PROJECT run.py SCRIPT TO ATTACH THE QEMU NIC.");
         }
     }
@@ -2489,7 +2626,7 @@ fn show_netcheck(console: &mut Console) {
     let mut passed = 0u64;
     let mut failed = 0u64;
     let driver_ok = net::is_ready();
-    console.write("E1000 DRIVER: "); console.write_line(if driver_ok { "PASS" } else { "FAIL" });
+    console.write("NETWORK DRIVER: "); console.write_line(if driver_ok { "PASS" } else { "FAIL" });
     if driver_ok { passed += 1; } else { failed += 1; console.write_line("NETWORK CHECK STOPPED: NO READY NIC."); return; }
     let link_ok = net::info().map(|value| value.link_up).unwrap_or(false);
     console.write("ETHERNET LINK: "); console.write_line(if link_ok { "PASS" } else { "FAIL" });
@@ -2621,7 +2758,7 @@ fn show_banner(console: &mut Console) {
     console.write_line("");
     console.write_line("XAVIEROS");
     console.write_line("A SMALL OS. BUILT FROM SCRATCH IN RUST.");
-    console.write_line("VERSION 0.2.5 | GRAPHICS & DEVICE UPDATE.");
+    console.write_line("VERSION 0.2.6 | NETWORKING & INTERRUPTS UPDATE.");
     console.write_line("");
 }
 
@@ -2901,7 +3038,11 @@ fn show_kernel_status(console: &mut Console) {
     console.write_line("SCHEDULER: COOPERATIVE KERNEL THREADS; PRIORITIES AND SLEEP/WAKE");
     console.write_line("SYNCHRONIZATION: IRQ-SAFE SPINLOCK; SINGLE-CORE ASSUMPTION");
     console.write_line(if diskfs::mount_status() { "DISK VFS: READY" } else { "DISK VFS: UNAVAILABLE" });
-    console.write_line(if net::is_ready() { "E1000 NETWORK: READY" } else { "E1000 NETWORK: UNAVAILABLE" });
+    console.write("NETWORK: "); console.write_line(net::status_text());
+    console.write("INTERRUPTS: "); console.write_line(interrupts::interrupt_mode_name());
+    console.write_line(if apic::is_active() { "ACPI / MADT / XAPIC / IOAPIC: ACTIVE (PIT + KEYBOARD ROUTED)" } else { "APIC: UNAVAILABLE; PIC FALLBACK" });
+    console.write_line("VIRTIO NETWORK: POLLED RX/TX; NO DEVICE IRQ / OFFLOAD / MULTIQUEUE");
+    console.write_line("DEFERRED I/O: COOPERATIVE IDLE-PATH QUEUE");
     console.write_line(if pci::is_initialized() { "PCI BUS MANAGER: READY" } else { "PCI BUS MANAGER: UNAVAILABLE" });
     console.write_line(if virtio_blk::is_ready() { "VIRTIO BLOCK: READY" } else if ata::is_ready() { "STORAGE: ATA PIO FALLBACK" } else { "STORAGE DRIVER: UNAVAILABLE" });
     console.write_line(if graphics::is_active() { "RENDERER V2: RAM BACKBUFFER + DIRTY TILES" } else { "RENDERER V2: DIRECT FRAMEBUFFER FALLBACK" });
@@ -2931,22 +3072,22 @@ fn show_pci_devices(console: &mut Console) {
 }
 
 fn show_driver_status(console: &mut Console) {
-    console.write_line("XAVIEROS DEVICE DRIVERS");
-    console.write("PCI ENUMERATOR: "); console.write_line(if pci::is_initialized() { "READY" } else { "UNAVAILABLE" });
-    console.write("VIRTIO-BLK: "); console.write_line(virtio_blk::status_text());
-    console.write("STORAGE BACKEND: "); console.write_line(ata::backend_name());
-    console.write("E1000: "); console.write_line(net::status_text());
+    console.write_line("XAVIEROS DRIVER REGISTRY V2");
+    drivers::for_each(|record| {
+        console.write(record.name);
+        console.write(" ["); console.write(record.bus); console.write("] : ");
+        console.write_line(record.state.as_str());
+    });
+    let stats = drivers::stats();
+    console.write("REGISTERED: "); console.write_decimal(stats.count as u64);
+    console.write(" | ACTIVE: "); console.write_decimal(stats.active as u64);
+    console.write(" | FAILED: "); console.write_decimal(stats.failed as u64);
+    console.write(" | STATE CHANGES: "); console.write_decimal(stats.transitions);
+    console.write_line("");
     if pci::find_class(0x0C, 0x03, Some(0x30)).is_some() {
-        console.write_line("XHCI: DETECTED; DRIVER NOT IMPLEMENTED");
-    } else {
-        console.write_line("XHCI: NOT DETECTED");
+        console.write_line("USB XHCI: DETECTED / UNSUPPORTED IN THIS RELEASE");
     }
-    if pci::find(0x1AF4, 0x1041).is_some() {
-        console.write_line("VIRTIO-NET: DETECTED; DRIVER NOT IMPLEMENTED");
-    } else {
-        console.write_line("VIRTIO-NET: NOT DETECTED");
-    }
-    console.write_line("VIRTIO-GPU / USB INPUT: NOT IMPLEMENTED");
+    console.write_line("REGISTRY IS STATIC: NO HOTPLUG, MODULE LOADER OR DRIVER UNLOAD.");
 }
 
 fn show_graphics_info(console: &mut Console) {
@@ -2965,15 +3106,97 @@ fn show_graphics_info(console: &mut Console) {
 
 fn show_irq(console: &mut Console) {
     console.write_line("XAVIEROS HARDWARE INTERRUPTS");
-    console.write_line(if interrupts::hardware_is_initialized() { "PIC: READY (MASTER 0X20 / SLAVE 0X28)" } else { "PIC: NOT INITIALIZED" });
-    console.write_line("PIT IRQ0: ENABLED");
+    console.write("MODE: "); console.write_line(interrupts::interrupt_mode_name());
+    console.write_line(if interrupts::hardware_is_initialized() { "PIT: READY (100 HZ LEGACY TIMER SOURCE)" } else { "PIT: NOT INITIALIZED" });
     console.write_line(if interrupts::keyboard_is_initialized() { "PS/2 KEYBOARD IRQ1: ENABLED" } else { "PS/2 KEYBOARD IRQ1: MASKED / SETUP FAILED" });
-    console.write("PIT TICKS: ");
-    console.write_decimal(interrupts::timer_ticks());
+    console.write("PIT TICKS: "); console.write_decimal(interrupts::timer_ticks()); console.write_line("");
+    console.write("DROPPED KEYBOARD SCANCODES: "); console.write_decimal(interrupts::keyboard_dropped_scancodes()); console.write_line("");
+    if apic::is_active() { show_irq_stats(console); }
+}
+
+fn show_apic_info(console: &mut Console) {
+    let stats = apic::stats();
+    console.write_line("XAVIEROS ACPI / APIC STATUS");
+    console.write("INTERRUPT MODE: "); console.write_line(interrupts::interrupt_mode_name());
+    if stats.active {
+        console.write("LOCAL APIC ID: "); console.write_decimal(stats.local_apic_id as u64); console.write_line("");
+        console.write("LOCAL APIC VERSION: 0x"); console.write_hex(stats.local_apic_version as u64); console.write_line("");
+        console.write("IO APICS: "); console.write_decimal(stats.io_apics as u64); console.write_line("");
+        console.write("PIT GSI: "); console.write_decimal(stats.timer_gsi as u64); console.write_line("");
+        console.write("KEYBOARD GSI: "); console.write_decimal(stats.keyboard_gsi as u64); console.write_line("");
+        console.write_line("ROUTED SOURCES: PIT IRQ0 / PS2 KEYBOARD IRQ1 ONLY");
+        console.write_line("LOCAL APIC TIMER IS MASKED; PIT REMAINS THE TIME SOURCE.");
+    } else {
+        console.write_line("ACPI MADT / XAPIC ROUTING IS NOT ACTIVE; LEGACY PIC FALLBACK IS IN USE.");
+    }
+    console.write_line("X2APIC, MSI/MSI-X AND SMP ARE NOT ENABLED.");
+}
+
+fn show_irq_stats(console: &mut Console) {
+    let stats = apic::stats();
+    console.write_line("XAVIEROS INTERRUPT COUNTERS");
+    console.write("INTERRUPT MODE: "); console.write_line(interrupts::interrupt_mode_name());
+    console.write("PIT TICKS: "); console.write_decimal(interrupts::timer_ticks()); console.write_line("");
+    console.write("IOAPIC PIT ROUTE: ");
+    if stats.active { console.write_decimal(stats.timer_interrupts); } else { console.write("N/A (PIC MODE)"); }
     console.write_line("");
-    console.write("DROPPED KEYBOARD SCANCODES: ");
-    console.write_decimal(interrupts::keyboard_dropped_scancodes());
+    console.write("KEYBOARD IOAPIC ROUTE: ");
+    if stats.active { console.write_decimal(stats.keyboard_interrupts); } else { console.write("N/A (PIC MODE)"); }
     console.write_line("");
+    console.write("DROPPED KEYBOARD SCANCODES: "); console.write_decimal(interrupts::keyboard_dropped_scancodes()); console.write_line("");
+}
+
+fn show_async_io_stats(console: &mut Console) {
+    let stats = async_io::stats();
+    console.write_line("XAVIEROS DEFERRED BLOCK I/O");
+    console.write("QUEUED: "); console.write_decimal(stats.queued as u64);
+    console.write(" | RUNNING: "); console.write_decimal(stats.running as u64); console.write_line("");
+    console.write("SUBMITTED: "); console.write_decimal(stats.submitted);
+    console.write(" | COMPLETED: "); console.write_decimal(stats.completed);
+    console.write(" | FAILED: "); console.write_decimal(stats.failed); console.write_line("");
+    console.write("IDLE-PATH POLLS: "); console.write_decimal(stats.poll_cycles); console.write_line("");
+    console.write_line("NOTE: REQUESTS ARE DEFERRED; DEVICE TRANSACTIONS STILL USE SYNCHRONOUS POLLING.");
+}
+
+fn command_async_read(console: &mut Console, arguments: &str) {
+    let Some(lba_text) = arguments.split_whitespace().next() else {
+        console.write_line("USAGE: IOREAD <LBA> (READ-ONLY SECTOR TEST)"); return;
+    };
+    if arguments.split_whitespace().count() != 1 {
+        console.write_line("USAGE: IOREAD <LBA>"); return;
+    }
+    let Ok(lba) = lba_text.parse::<u32>() else {
+        console.write_line("LBA MUST BE A DECIMAL 32-BIT INTEGER."); return;
+    };
+    match async_io::submit_read(lba) {
+        Ok(handle) => {
+            console.write("QUEUED READ: LBA "); console.write_decimal(lba as u64);
+            console.write(" | HANDLE "); console.write_decimal(handle as u64);
+            console.write_line(". USE IOPOLL <HANDLE> TO COLLECT THE RESULT.");
+        }
+        Err(error) => { console.write("IOREAD FAILED: "); console.write_line(error); }
+    }
+}
+
+fn command_async_poll(console: &mut Console, arguments: &str) {
+    let Some(handle_text) = arguments.split_whitespace().next() else {
+        console.write_line("USAGE: IOPOLL <HANDLE>"); return;
+    };
+    if arguments.split_whitespace().count() != 1 { console.write_line("USAGE: IOPOLL <HANDLE>"); return; }
+    let Ok(handle) = handle_text.parse::<u32>() else { console.write_line("HANDLE MUST BE A DECIMAL 32-BIT INTEGER."); return; };
+    let mut sector = [0u8; 512];
+    match async_io::take_result(handle, &mut sector) {
+        Ok(false) => console.write_line("I/O REQUEST IS STILL PENDING. RETRY IOPOLL."),
+        Ok(true) => {
+            console.write_line("READ COMPLETED: 512 BYTES. FIRST 32 BYTES:");
+            for (index, byte) in sector[..32].iter().copied().enumerate() {
+                if index != 0 { console.write(" "); }
+                write_hex_byte(console, byte);
+            }
+            console.write_line("");
+        }
+        Err(error) => { console.write("IOPOLL FAILED: "); console.write_line(error); }
+    }
 }
 
 fn run_diagnostics(console: &mut Console, memory_summary: Option<(MemoryStats, bool)>) {
@@ -2987,8 +3210,8 @@ fn run_diagnostics(console: &mut Console, memory_summary: Option<(MemoryStats, b
     console.write_decimal(framebuffer_height);
     console.write_line(" @ 32 BPP");
     console.write_line("INPUT: PS/2 KEYBOARD IRQ + RING BUFFER");
-    console.write_line(if ata::is_ready() { "ATA PIO PRIMARY MASTER: READY" } else { "ATA PIO DISK: UNAVAILABLE" });
-    console.write("E1000 NETWORK: "); console.write_line(net::status_text());
+    console.write("STORAGE BACKEND: "); console.write_line(ata::backend_name());
+    console.write("NETWORK DRIVER: "); console.write_line(net::status_text());
     console.write_line(if diskfs::mount_status() { "XVDISKFS MOUNT: /DISK READY" } else { "XVDISKFS MOUNT: UNAVAILABLE" });
     let (task_total, task_runnable, context_switches) = task::stats();
     console.write("COOPERATIVE TASKS: "); console.write_decimal(task_total as u64);
@@ -3086,9 +3309,9 @@ fn show_sysinfo(console: &mut Console, memory_summary: Option<(MemoryStats, bool
 
     console.write_line("");
     if console.max_cols >= 74 {
-        sysinfo_row(console, "XX              XX", "XAVIEROS 0.2.5");
+        sysinfo_row(console, "XX              XX", "XAVIEROS 0.2.6");
         sysinfo_row(console, " XX            XX ", "----------------");
-        sysinfo_row(console, "  XX          XX  ", "OS: XAVIEROS 0.2.5");
+        sysinfo_row(console, "  XX          XX  ", "OS: XAVIEROS 0.2.6");
         sysinfo_row(console, "   XX        XX   ", "KERNEL: RUST NO_STD");
         sysinfo_row(console, "    XX      XX    ", "ARCH: X86_64");
         sysinfo_row(console, "     XX    XX     ", "BOOTLOADER: LIMINE");
@@ -3144,7 +3367,7 @@ fn show_sysinfo(console: &mut Console, memory_summary: Option<(MemoryStats, bool
         console.write_line("    XX      XX"); console.write_line("   XX        XX");
         console.write_line("  XX          XX"); console.write_line(" XX            XX");
         console.write_line("XX              XX");
-        console.write_line("XAVIEROS 0.2.5"); console.write_line("---------------");
+        console.write_line("XAVIEROS 0.2.6"); console.write_line("---------------");
         console.write_line("KERNEL: RUST NO_STD"); console.write_line("ARCH: X86_64");
         console.write_line("BOOTLOADER: LIMINE");
         console.write("USER: "); console.write_line(username);
@@ -3225,7 +3448,7 @@ fn show_health(console: &mut Console, memory_summary: Option<(MemoryStats, bool)
         ("INITRAMFS", fs::info().is_ok()),
         ("WRITABLE XVDISKFS", diskfs::mount_status()),
         ("USER DATABASE", users::is_initialized()),
-        ("E1000 NETWORK", net::is_ready()),
+        ("NETWORK BACKEND", net::is_ready()),
     ];
     for (name, okay) in rows {
         console.write(name); console.write(": "); console.write_line(if okay { "READY" } else { "UNAVAILABLE / CHECK" });

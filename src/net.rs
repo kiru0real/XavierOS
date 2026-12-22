@@ -1,4 +1,4 @@
-//! Minimal polled Intel E1000 networking for XavierOS/QEMU user-mode networking.
+//! Polled Ethernet transports (modern VirtIO Network with Intel E1000 fallback) for QEMU user-mode networking.
 //!
 //! The driver uses explicitly mapped HHDM MMIO and physically contiguous DMA.
 //! It targets QEMU's emulated E1000 and user-mode NAT: DHCPv4 with a static
@@ -9,8 +9,9 @@ use core::arch::asm;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use crate::sync::SpinLock;
 
-use crate::{interrupts, memory, pci};
+use crate::{interrupts, memory, pci, virtio_net};
 
 const PCI_VENDOR_INTEL: u16 = 0x8086;
 
@@ -87,6 +88,14 @@ const STATUS_READY: u8 = 1;
 const STATUS_NOT_FOUND: u8 = 2;
 const STATUS_FAILED: u8 = 3;
 static DRIVER_STATUS: AtomicU8 = AtomicU8::new(STATUS_UNINITIALIZED);
+const BACKEND_E1000: u8 = 1;
+const BACKEND_VIRTIO: u8 = 2;
+static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy)]
+struct ArpCache { valid: bool, ip: [u8; 4], mac: [u8; 6] }
+impl ArpCache { const EMPTY: Self = Self { valid: false, ip: [0; 4], mac: [0; 6] }; }
+static ARP_CACHE: SpinLock<ArpCache> = SpinLock::new(ArpCache::EMPTY);
 static TX_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static RX_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static TX_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -125,9 +134,6 @@ struct DriverState {
     tx_next: usize,
     rx_next: usize,
     mac: [u8; 6],
-    arp_valid: bool,
-    arp_ip: [u8; 4],
-    arp_mac: [u8; 6],
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +224,15 @@ pub fn probe_e1000() -> ProbeResult {
 /// Initialize E1000 MMIO registers, DMA descriptor rings, and the fixed QEMU-usernet profile.
 pub fn initialize() -> Result<(), &'static str> {
     DRIVER_STATUS.store(STATUS_UNINITIALIZED, Ordering::Release);
+    ACTIVE_BACKEND.store(0, Ordering::Release);
+    clear_arp_cache();
+    if let Ok(mac) = virtio_net::initialize() {
+        ACTIVE_BACKEND.store(BACKEND_VIRTIO, Ordering::Release);
+        DRIVER_STATUS.store(STATUS_READY, Ordering::Release);
+        crate::klog::log(crate::klog::Level::Info, "VirtIO network transport initialized");
+        let _ = mac;
+        return Ok(());
+    }
     let device = match probe_e1000() {
         ProbeResult::Found(device) => device,
         ProbeResult::NotFound => {
@@ -349,11 +364,9 @@ pub fn initialize() -> Result<(), &'static str> {
         tx_next: 0,
         rx_next: 0,
         mac,
-        arp_valid: false,
-        arp_ip: [0; 4],
-        arp_mac: [0; 6],
     };
     unsafe { addr_of_mut!(DRIVER_STATE).cast::<DriverState>().write(state); }
+    ACTIVE_BACKEND.store(BACKEND_E1000, Ordering::Release);
     DRIVER_STATUS.store(STATUS_READY, Ordering::Release);
     Ok(())
 }
@@ -372,20 +385,35 @@ pub fn set_timeout_seconds(seconds: u16) -> Result<(), &'static str> {
 fn network_timeout_ticks() -> u64 { NETWORK_TIMEOUT_TICKS.load(Ordering::Acquire) }
 
 pub fn status_text() -> &'static str {
-    match DRIVER_STATUS.load(Ordering::Acquire) {
-        STATUS_READY => "READY",
-        STATUS_NOT_FOUND => "NO E1000 DEVICE",
-        STATUS_FAILED => "INITIALIZATION FAILED",
+    match (DRIVER_STATUS.load(Ordering::Acquire), ACTIVE_BACKEND.load(Ordering::Acquire)) {
+        (STATUS_READY, BACKEND_VIRTIO) => "READY (VIRTIO-NET)",
+        (STATUS_READY, BACKEND_E1000) => "READY (E1000)",
+        (STATUS_NOT_FOUND, _) => "NO SUPPORTED NETWORK DEVICE",
+        (STATUS_FAILED, _) => "INITIALIZATION FAILED",
         _ => "NOT INITIALIZED",
     }
 }
 
+pub fn backend_name() -> &'static str {
+    match ACTIVE_BACKEND.load(Ordering::Acquire) {
+        BACKEND_VIRTIO => "VIRTIO-NET MODERN PCI",
+        BACKEND_E1000 => "INTEL E1000",
+        _ => "UNAVAILABLE",
+    }
+}
+
 pub fn info() -> Option<NetworkInfo> {
-    let state_pointer = state_ptr()?;
-    let state = unsafe { &mut *state_pointer };
+    let backend = ACTIVE_BACKEND.load(Ordering::Acquire);
+    let (mac, link_up) = if backend == BACKEND_VIRTIO {
+        (virtio_net::mac_address()?, virtio_net::link_up())
+    } else {
+        let state_pointer = state_ptr()?;
+        let state = unsafe { &mut *state_pointer };
+        (state.mac, (unsafe { mmio_read(state.mmio, REG_STATUS) } & (1 << 1)) != 0)
+    };
     Some(NetworkInfo {
-        mac: state.mac,
-        link_up: (unsafe { mmio_read(state.mmio, REG_STATUS) } & (1 << 1)) != 0,
+        mac,
+        link_up,
         local_ip: configured_ip(&CONFIG_LOCAL_IP),
         netmask: configured_ip(&CONFIG_NETMASK),
         gateway: configured_ip(&CONFIG_GATEWAY_IP),
@@ -409,7 +437,7 @@ pub fn statistics() -> NetworkStats {
 }
 
 pub fn check_gateway() -> Result<(), &'static str> {
-    if !is_ready() { return Err("E1000 driver is not ready"); }
+    if !is_ready() { return Err("network driver is not ready"); }
     let network = info().ok_or("network information is unavailable")?;
     if !network.link_up { return Err("Ethernet link is down"); }
     resolve_mac(network.gateway).map(|_| ())
@@ -421,7 +449,7 @@ pub fn check_dns() -> Result<[u8; 4], &'static str> {
 
 /// Resolve an IPv4 literal or DNS hostname once before issuing repeated probes.
 pub fn resolve_target(target: &str) -> Result<[u8; 4], &'static str> {
-    if !is_ready() { return Err("E1000 driver is not ready; run NET for status"); }
+    if !is_ready() { return Err("network driver is not ready; run NET for status"); }
     if info().map(|net| !net.link_up).unwrap_or(true) {
         return Err("Ethernet link is down; check NET and the QEMU NIC configuration");
     }
@@ -443,7 +471,7 @@ pub fn ping(target: &str, sequence: u16) -> Result<PingReply, &'static str> {
 
 /// Send one ICMP echo request to a resolved IPv4 address.
 pub fn ping_address(address: [u8; 4], sequence: u16) -> Result<PingReply, &'static str> {
-    if !is_ready() { return Err("E1000 driver is not ready; run NET for status"); }
+    if !is_ready() { return Err("network driver is not ready; run NET for status"); }
     if info().map(|net| !net.link_up).unwrap_or(true) {
         return Err("Ethernet link is down; check NET and the QEMU NIC configuration");
     }
@@ -568,13 +596,10 @@ fn quoted_echo_matches(icmp_error: &[u8], destination: [u8; 4], sequence: u16) -
 
 fn resolve_mac(address: [u8; 4]) -> Result<[u8; 6], &'static str> {
     {
-        let state_pointer = state_ptr().ok_or("E1000 driver is not ready")?;
-        let state = unsafe { &mut *state_pointer };
-        if state.arp_valid && state.arp_ip == address {
-            return Ok(state.arp_mac);
-        }
+        let cache = ARP_CACHE.lock();
+        if cache.valid && cache.ip == address { return Ok(cache.mac); }
     }
-    let state_mac = unsafe { &mut *state_ptr().ok_or("E1000 driver is not ready")? }.mac;
+    let state_mac = active_mac().ok_or("network MAC address is unavailable")?;
     let mut frame = [0u8; 60];
     frame[0..6].fill(0xFF);
     frame[6..12].copy_from_slice(&state_mac);
@@ -604,11 +629,10 @@ fn resolve_mac(address: [u8; 4]) -> Result<[u8; 6], &'static str> {
                 let mut mac = [0u8; 6];
                 mac.copy_from_slice(&response[22..28]);
                 if mac != [0; 6] && mac[0] & 1 == 0 {
-                    let state_pointer = state_ptr().ok_or("E1000 driver is not ready")?;
-                    let state = unsafe { &mut *state_pointer };
-                    state.arp_valid = true;
-                    state.arp_ip = address;
-                    state.arp_mac = mac;
+                    let mut cache = ARP_CACHE.lock();
+                    cache.valid = true;
+                    cache.ip = address;
+                    cache.mac = mac;
                     return Ok(mac);
                 }
             }
@@ -753,7 +777,7 @@ fn send_ipv4_to_mac(destination: [u8; 4], destination_mac: [u8; 6], protocol: u8
 
 fn send_ipv4_from_to_mac(source_ip: [u8; 4], destination: [u8; 4], destination_mac: [u8; 6], protocol: u8, payload: &[u8]) -> Result<(), &'static str> {
     if payload.len() > 1480 { return Err("IPv4 payload too large"); }
-    let source_mac = unsafe { &mut *state_ptr().ok_or("E1000 driver is not ready")? }.mac;
+    let source_mac = active_mac().ok_or("network MAC address is unavailable")?;
     let mut frame = [0u8; MAX_FRAME_SIZE];
     frame[0..6].copy_from_slice(&destination_mac);
     frame[6..12].copy_from_slice(&source_mac);
@@ -791,24 +815,24 @@ pub fn dhcp_enabled() -> bool {
     CONFIG_DHCP.load(Ordering::Acquire) != 0
 }
 
-/// Restore the default QEMU user-network IPv4 profile without restarting E1000.
+/// Restore the default QEMU user-network IPv4 profile without restarting the active Ethernet backend.
 pub fn use_static_fallback() {
     CONFIG_LOCAL_IP.store(u32::from_be_bytes(DEFAULT_LOCAL_IP), Ordering::Release);
     CONFIG_GATEWAY_IP.store(u32::from_be_bytes(DEFAULT_GATEWAY_IP), Ordering::Release);
     CONFIG_DNS_IP.store(u32::from_be_bytes(DEFAULT_DNS_IP), Ordering::Release);
     CONFIG_NETMASK.store(u32::from_be_bytes(DEFAULT_NETMASK), Ordering::Release);
     CONFIG_DHCP.store(0, Ordering::Release);
-    if let Some(pointer) = state_ptr() { unsafe { (*pointer).arp_valid = false; } }
+    clear_arp_cache();
 }
 
 /// Run a bounded DHCP DISCOVER/OFFER/REQUEST/ACK exchange. The existing
 /// address remains active unless a complete, validated ACK is received.
 pub fn acquire_dhcp() -> Result<(), &'static str> {
-    if !is_ready() { return Err("E1000 driver is not ready"); }
+    if !is_ready() { return Err("network driver is not ready"); }
     if info().map(|network| !network.link_up).unwrap_or(true) {
         return Err("Ethernet link is down");
     }
-    let mac = unsafe { (&*state_ptr().ok_or("E1000 driver is not ready")?).mac };
+    let mac = active_mac().ok_or("network MAC address is unavailable")?;
     let mut xid = (interrupts::timer_ticks() as u32) ^ (read_tsc() as u32)
         ^ u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]])
         ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]);
@@ -840,12 +864,7 @@ pub fn acquire_dhcp() -> Result<(), &'static str> {
     CONFIG_GATEWAY_IP.store(u32::from_be_bytes(gateway), Ordering::Release);
     CONFIG_DNS_IP.store(u32::from_be_bytes(dns), Ordering::Release);
     CONFIG_DHCP.store(1, Ordering::Release);
-    if let Some(pointer) = state_ptr() {
-        let state = unsafe { &mut *pointer };
-        state.arp_valid = false;
-        state.arp_ip = [0; 4];
-        state.arp_mac = [0; 6];
-    }
+    clear_arp_cache();
     Ok(())
 }
 
@@ -904,7 +923,7 @@ fn http_get_follow_redirects(url: &str, output: &mut [u8]) -> Result<HttpRespons
 
 /// Single HTTP/1.0 transaction. Redirect handling is owned by `http_get` above.
 fn http_get_once(url: &str, output: &mut [u8]) -> Result<HttpResponseInfo, &'static str> {
-    if !is_ready() { return Err("E1000 driver is not ready"); }
+    if !is_ready() { return Err("network driver is not ready"); }
     if output.len() < 128 { return Err("HTTP response buffer must be at least 128 bytes"); }
     let parsed = parse_http_url(url)?;
     let destination = resolve_target(parsed.host)?;
@@ -959,7 +978,7 @@ fn http_get_once(url: &str, output: &mut [u8]) -> Result<HttpResponseInfo, &'sta
     append_bytes(&mut request, &mut request_len, parsed.path.as_bytes())?;
     append_bytes(&mut request, &mut request_len, b" HTTP/1.0\r\nHost: ")?;
     append_bytes(&mut request, &mut request_len, parsed.host_header.as_bytes())?;
-    append_bytes(&mut request, &mut request_len, b"\r\nUser-Agent: XavierOS/0.2.5\r\nConnection: close\r\nAccept: */*\r\n\r\n")?;
+    append_bytes(&mut request, &mut request_len, b"\r\nUser-Agent: XavierOS/0.2.6\r\nConnection: close\r\nAccept: */*\r\n\r\n")?;
     if request_len > TCP_MAX_PAYLOAD { return Err("HTTP request exceeds supported TCP payload size"); }
 
     let request_sequence = initial_sequence.wrapping_add(1);
@@ -1461,9 +1480,9 @@ fn wait_for_dhcp_reply(xid: u32, mac: [u8; 6], expected_type: u8) -> Result<Dhcp
     Err("DHCP timed out (poll limit reached)")
 }
 
-fn transmit_frame(frame: &[u8]) -> Result<(), &'static str> {
+fn transmit_e1000_frame(frame: &[u8]) -> Result<(), &'static str> {
     if frame.len() < 14 || frame.len() > MAX_FRAME_SIZE { TX_ERROR_COUNT.fetch_add(1, Ordering::Relaxed); return Err("invalid Ethernet frame size"); }
-    let state_pointer = match state_ptr() { Some(value) => value, None => { TX_ERROR_COUNT.fetch_add(1, Ordering::Relaxed); return Err("E1000 driver is not ready"); } };
+    let state_pointer = match state_ptr() { Some(value) => value, None => { TX_ERROR_COUNT.fetch_add(1, Ordering::Relaxed); return Err("network driver is not ready"); } };
     let state = unsafe { &mut *state_pointer };
     let index = state.tx_next;
     let desc = unsafe { state.dma_virtual.add(TX_RING_OFFSET + index * DESC_SIZE) };
@@ -1507,7 +1526,7 @@ fn transmit_frame(frame: &[u8]) -> Result<(), &'static str> {
     Err("E1000 transmit timed out")
 }
 
-fn receive_frame(output: &mut [u8; MAX_PACKET_SIZE]) -> Option<usize> {
+fn receive_e1000_frame(output: &mut [u8; MAX_PACKET_SIZE]) -> Option<usize> {
     let state_pointer = state_ptr()?;
     let state = unsafe { &mut *state_pointer };
     let index = state.rx_next;
@@ -1533,6 +1552,28 @@ fn receive_frame(output: &mut [u8; MAX_PACKET_SIZE]) -> Option<usize> {
     unsafe { mmio_write(state.mmio, REG_RDT, index as u32); }
     state.rx_next = (index + 1) % RX_COUNT;
     result
+}
+
+
+fn transmit_frame(frame: &[u8]) -> Result<(), &'static str> {
+    if ACTIVE_BACKEND.load(Ordering::Acquire) == BACKEND_VIRTIO {
+        let result = virtio_net::transmit_frame(frame);
+        if result.is_ok() { TX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed); }
+        else { TX_ERROR_COUNT.fetch_add(1, Ordering::Relaxed); }
+        result
+    } else {
+        transmit_e1000_frame(frame)
+    }
+}
+
+fn receive_frame(output: &mut [u8; MAX_PACKET_SIZE]) -> Option<usize> {
+    if ACTIVE_BACKEND.load(Ordering::Acquire) == BACKEND_VIRTIO {
+        let result = virtio_net::receive_frame(output);
+        if result.is_some() { RX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed); }
+        result
+    } else {
+        receive_e1000_frame(output)
+    }
 }
 
 struct Ipv4View<'a> {
@@ -1624,6 +1665,19 @@ unsafe fn mmio_read(base: *mut u32, offset: usize) -> u32 {
 
 unsafe fn mmio_write(base: *mut u32, offset: usize, value: u32) {
     unsafe { write_volatile(base.add(offset / 4), value); }
+}
+
+fn active_mac() -> Option<[u8; 6]> {
+    match ACTIVE_BACKEND.load(Ordering::Acquire) {
+        BACKEND_VIRTIO => virtio_net::mac_address(),
+        BACKEND_E1000 => state_ptr().map(|pointer| unsafe { (*pointer).mac }),
+        _ => None,
+    }
+}
+
+fn clear_arp_cache() {
+    let mut cache = ARP_CACHE.lock();
+    *cache = ArpCache::EMPTY;
 }
 
 fn state_ptr() -> Option<*mut DriverState> {

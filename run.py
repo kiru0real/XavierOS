@@ -75,6 +75,7 @@ def main() -> int:
     parser.add_argument("--reset-disk", action="store_true", help="erase and recreate the persistent 16 MiB virtual disk")
     parser.add_argument("--no-disk", action="store_true", help="run without attaching the persistent writable disk")
     parser.add_argument("--ata-disk", action="store_true", help="attach the persistent disk through legacy IDE/ATA instead of modern VirtIO Block")
+    parser.add_argument("--e1000-net", action="store_true", help="attach the QEMU NIC through Intel E1000 instead of modern VirtIO Network")
     args = parser.parse_args()
     if needs_rebuild():
         print("A missing or out-of-date ISO was detected; building XavierOS first.", flush=True)
@@ -92,10 +93,17 @@ def main() -> int:
         print(f"error: QEMU was not found. {hint}", file=sys.stderr)
         return 1
     print("Starting XavierOS in QEMU; close the emulator window to stop it.", flush=True)
-    # Standard VGA keeps the existing Bochs VBE display controls. E1000 stays
-    # available for the current network stack; storage defaults to modern VirtIO.
+    # Standard VGA keeps the existing Bochs VBE display controls. Network and
+    # storage default to modern VirtIO; E1000 and ATA remain explicit fallbacks.
     command = [qemu, "-machine", "pc", "-vga", "std", "-cpu", "max", "-rtc", "base=utc", "-m", "256M", "-cdrom", "build/xavieros.iso", "-boot", "d",
-               "-netdev", "user,id=xvnet0", "-device", "e1000,netdev=xvnet0"]
+               "-netdev", "user,id=xvnet0"]
+    if args.e1000_net:
+        command.extend(["-device", "e1000,netdev=xvnet0"])
+        net_backend = "Intel E1000"
+    else:
+        command.extend(["-device", "virtio-net-pci,netdev=xvnet0,disable-legacy=on,disable-modern=off"])
+        net_backend = "modern VirtIO Network PCI"
+    print(f"Network attached through {net_backend}.", flush=True)
     if not args.no_disk:
         try:
             disk = ensure_disk_image(args.reset_disk)

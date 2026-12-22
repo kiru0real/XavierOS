@@ -1,16 +1,16 @@
-XAVIEROS 0.2.5
+XAVIEROS 0.2.6
 
-The desktop boots to a framebuffer wallpaper, dock, and custom transparent mouse cursor.
-Use the mouse if available, or navigate the dock with Left/Right and Enter.
-Press T to open Terminal. Type DESKTOP in Terminal to return here.
+The desktop includes Files, Terminal, Network, Clock, Settings, About,
+Device Manager, Network Monitor (M), and Interrupt Monitor (I).
+Use the mouse if available, or navigate with the keyboard. Press T to open
+Terminal and type DESKTOP to return to the desktop.
 
-The Files, Network, Clock, Settings and About windows are preview panels
-inside the kernel, not isolated user applications.
+Kernel additions in 0.2.6: modern VirtIO Network with E1000 fallback;
+ACPI MADT-based single-core xAPIC/IOAPIC routing with legacy PIC fallback;
+static driver registry; bounded deferred block-I/O queue; network and
+interrupt diagnostics. Network RX/TX and storage I/O remain polled.
 
-Version: 0.2.5
+Version: 0.2.6
 License: MIT
-
-Kernel foundations: IRQ-safe heap/PMM locks; cooperative kernel threads with
-dynamic stacks, priorities, sleep/wake; active four-level supervisor VMM;
-fixed-capacity kernel event log and scheduler/memory diagnostics.
-Limitations: no preemption, Ring 3 processes, SMP, or isolated address spaces.
+Limitations: no SMP, preemptive scheduling, Ring 3 process isolation,
+interrupt-driven network/storage completion, USB xHCI, or VirtIO-GPU.

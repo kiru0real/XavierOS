@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.2.6 — Networking & Interrupts Update
+
+### Added
+- Added a modern VirtIO 1.x PCI Network driver with one polled RX/TX split-queue pair, MAC address discovery, optional link-status reporting, bounded frame sizes, and a transport-neutral Ethernet API integrated with the existing IPv4 stack. Intel E1000 remains the fallback.
+- Added ACPI RSDP discovery through Limine and bounded RSDT/XSDT + MADT parsing with checksums and entry validation. Added single-core xAPIC / I/O APIC routing for PIT IRQ0 and PS/2 keyboard IRQ1, including ACPI interrupt-source overrides and legacy PIC fallback.
+- Added a static driver registry with explicit DISCOVERED, INITIALIZING, ACTIVE, FAILED and UNSUPPORTED states, surfaced through `DRIVERS` and Device Manager.
+- Added a bounded deferred block-I/O request queue with generation-tagged handles, idle-path servicing, and `IOREAD`, `IOPOLL` and `IOSTAT` diagnostics.
+- Added desktop Network Monitor (`M`) and Interrupt Monitor (`I`) panels with live link, MAC/IP, packet, PIT, keyboard and APIC-routing statistics.
+
+### Build fixes
+- Fixed ACPI RSDP-length and RSDT-entry cast syntax so the unsafe volatile reads are parenthesized before integer casts.
+- Fixed VirtIO Network link-status MMIO pointer conversions and supplied the RX queue ID to the 16-bit queue-notification write.
+- Fixed the early ACPI page fault by requesting Limine base revision 4, validating the revision actually selected by the bootloader, and consuming the already-HHDM-translated RSDP pointer without applying the offset twice. If revision 4 is unavailable, APIC setup now exits cleanly and keeps the legacy PIC path.
+
+### Display compatibility fix
+- Replaced the 1366×768 boot and Settings profile with 1360×768. QEMU/Bochs VBE requires an 8-pixel-aligned horizontal resolution, which 1366 does not satisfy.
+- Added a preflight guard so invalid VBE dimensions are rejected before device registers or framebuffer mappings are changed.
+- Added serial startup diagnostics for the actual Limine framebuffer width, height, colour depth, pitch and memory model.
+
+### Startup sequence fix
+- Deferred the synchronous DHCP lease request until after the first desktop frame is presented. The previous boot path waited for DHCP before enabling interrupts even though the timeout depends on PIT ticks, which could leave QEMU on a black screen before the graphical Login Manager appeared.
+- Added a host-side regression test that checks DHCP is not called before first paint and that the deferred request runs after the desktop has enabled interrupts.
+
+### Improved
+- Network initialization now prefers modern VirtIO Network and falls back to the shared-PCI E1000 driver. QEMU defaults to VirtIO Network; `--e1000-net` selects E1000.
+- APIC initialization validates required GSI routes before enabling local APIC operation, checks I/O APIC ranges and redirect-table selector bounds, programs required entries masked before unmasking, and preserves unrelated IMCR bits.
+- Driver status now distinguishes the active backend from a detected but unused fallback and from unsupported hardware.
+- Network and interrupt monitors refresh their own application windows without forcing a full desktop repaint. The Dock switches to compact cells at narrower framebuffer widths to fit the nine applications.
+
+### Limitations
+- VirtIO Network uses a single polled RX/TX pair. Checksum/TSO offload, merged receive buffers, multiqueue, control virtqueue, interrupt-driven packet completion and recovery after a queue fault are not implemented.
+- APIC support is single-core xAPIC + I/O APIC only and routes PIT IRQ0 and PS/2 keyboard IRQ1. The Local APIC timer remains masked; x2APIC, MSI/MSI-X, NMI routing, SMP and inter-processor interrupts are not implemented. The legacy PIC remains the fallback.
+- The driver registry is static: no dynamic modules, hotplug, driver unload or general bus binding framework.
+- Deferred block I/O provides queued handles and idle-path service, but the underlying storage transaction is still synchronous polling. It does not yet integrate scheduler blocking/wakeup or interrupt-driven DMA completion.
+- USB xHCI, VirtIO-GPU, Ring 3 processes, isolated address spaces and SMP remain future work. Host-side tests do not prove Rust compilation or QEMU runtime; run the Windows build and QEMU checks before publishing.
+
 ## 0.2.5 — Graphics & Hardware Update
 
 - Fixed a Rust compile error in VirtIO Block initialization by binding the parsed notification multiplier before validating and using it.

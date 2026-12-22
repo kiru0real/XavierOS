@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static HARDWARE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static APIC_MODE: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static KEYBOARD_HEAD: AtomicUsize = AtomicUsize::new(0);
@@ -96,7 +97,7 @@ unsafe extern "C" {
     fn isr8(); fn isr9(); fn isr10(); fn isr11(); fn isr12(); fn isr13(); fn isr14(); fn isr15();
     fn isr16(); fn isr17(); fn isr18(); fn isr19(); fn isr20(); fn isr21(); fn isr22(); fn isr23();
     fn isr24(); fn isr25(); fn isr26(); fn isr27(); fn isr28(); fn isr29(); fn isr30(); fn isr31();
-    fn irq0(); fn irq1();
+    fn irq0(); fn irq1(); fn irq_spurious();
 }
 
 /// Install all IDT entries. CPU interrupts remain disabled until the console is ready.
@@ -141,6 +142,7 @@ pub fn initialize() {
     unsafe {
         write_volatile(idt_ptr.add(32), IdtEntry::interrupt_gate(irq0 as usize as u64, selector));
         write_volatile(idt_ptr.add(33), IdtEntry::interrupt_gate(irq1 as usize as u64, selector));
+        write_volatile(idt_ptr.add(255), IdtEntry::interrupt_gate(irq_spurious as usize as u64, selector));
     }
 
     let idtr = Idtr {
@@ -204,6 +206,32 @@ pub fn initialize_hardware() {
 
 pub fn hardware_is_initialized() -> bool {
     HARDWARE_INITIALIZED.load(Ordering::Acquire)
+}
+
+pub unsafe fn select_apic_destination() {
+    // IMCR is optional on some legacy systems. Preserve unrelated routing bits
+    // while setting bit 0 to switch external interrupt delivery to APIC.
+    unsafe {
+        outb(0x22, 0x70);
+        let current = inb(0x23);
+        outb(0x23, current | 0x01);
+    }
+}
+
+pub fn activate_apic_mode() {
+    unsafe {
+        // The I/O APIC now owns the only enabled external sources (PIT IRQ0 and
+        // PS/2 keyboard IRQ1). Keep both legacy 8259 controllers fully masked.
+        outb(0x21, 0xFF);
+        outb(0xA1, 0xFF);
+    }
+    APIC_MODE.store(true, Ordering::Release);
+}
+
+pub fn apic_mode_active() -> bool { APIC_MODE.load(Ordering::Acquire) }
+
+pub fn interrupt_mode_name() -> &'static str {
+    if apic_mode_active() { "XAPIC + IOAPIC" } else { "LEGACY PIC + PIT" }
 }
 
 pub fn keyboard_is_initialized() -> bool {
@@ -361,6 +389,12 @@ pub fn enable_interrupts() {
 /// Idle until the next maskable interrupt. STI's interrupt shadow makes the
 /// following HLT safe against the usual check-then-sleep race.
 pub fn wait_for_interrupt() {
+    // Service one deferred block-I/O request from normal kernel context. Device
+    // transactions may poll, but this function is never called from an IRQ handler.
+    if crate::async_io::has_pending() {
+        let _ = crate::async_io::poll();
+        return;
+    }
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
 }
 
@@ -393,7 +427,7 @@ extern "C" fn irq_dispatch(frame_ptr: *const InterruptFrame) {
     match vector {
         32 => { TIMER_TICKS.fetch_add(1, Ordering::Relaxed); }
         33 => {
-            // IRQ1: read the controller data register before acknowledging the PIC.
+            // IRQ1: read the controller data register before acknowledging the controller.
             let scancode = unsafe { inb(0x60) };
             let head = KEYBOARD_HEAD.load(Ordering::Relaxed);
             let tail = KEYBOARD_TAIL.load(Ordering::Acquire);
@@ -405,9 +439,15 @@ extern "C" fn irq_dispatch(frame_ptr: *const InterruptFrame) {
                 KEYBOARD_HEAD.store(head.wrapping_add(1), Ordering::Release);
             }
         }
-        _ => { /* No other legacy IRQ is unmasked at this stage. */ }
+        255 => { /* APIC spurious vector: no EOI is issued by architectural definition. */ }
+        _ => { /* No other external source is unmasked in this release. */ }
     }
-    unsafe { outb(0x20, 0x20); } // EOI to master PIC.
+    if vector == 255 { return; } // Spurious APIC vectors are never acknowledged with EOI.
+    if APIC_MODE.load(Ordering::Acquire) {
+        if vector == 32 || vector == 33 { crate::apic::record_irq(vector); crate::apic::eoi(); }
+    } else {
+        unsafe { outb(0x20, 0x20); } // EOI to master PIC.
+    }
 }
 
 unsafe fn outb(port: u16, value: u8) {
@@ -721,6 +761,12 @@ irq0:
 irq1:
     push 0
     push 33
+    jmp irq_common
+
+.global irq_spurious
+irq_spurious:
+    push 0
+    push 255
     jmp irq_common
 
 .global irq_common

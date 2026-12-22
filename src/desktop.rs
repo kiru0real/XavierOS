@@ -1,4 +1,4 @@
-//! XavierOS in-kernel desktop and login manager for v0.2.5.
+//! XavierOS in-kernel desktop and login manager for v0.2.6.
 //!
 //! This module provides the framebuffer compositor, desktop windows, file manager,
 //! system actions, and application panels. Applications still run in kernel space;
@@ -7,7 +7,7 @@
 
 use crate::{clock, config, interrupts, net, users, Framebuffer, KeyboardKey, MemoryStats};
 
-const APP_COUNT: usize = 7;
+const APP_COUNT: usize = 9;
 const CURSOR_WIDTH: usize = 24;
 const CURSOR_HEIGHT: usize = 24;
 const CURSOR_SAVE_WIDTH: usize = CURSOR_WIDTH;
@@ -24,13 +24,15 @@ const APP_CLOCK: usize = 3;
 const APP_SETTINGS: usize = 4;
 const APP_ABOUT: usize = 5;
 const APP_DEVICES: usize = 6;
-const BUILD_LABEL: &str = "XAVIEROS 0.2.5";
+const APP_NETMON: usize = 7;
+const APP_IRQMON: usize = 8;
+const BUILD_LABEL: &str = "XAVIEROS 0.2.6";
 const WALLPAPER_WIDTH: usize = 1470;
 const WALLPAPER_HEIGHT: usize = 904;
 // RGB24 pixels generated from the user-supplied wallpaper. Keeping the image as
 // raw RGB avoids needing a JPEG decoder inside this no_std kernel.
 const WALLPAPER_RGB: &[u8] = include_bytes!("../assets/wallpaper.rgb");
-const APP_NAMES: [&str; APP_COUNT] = ["FILES", "TERMINAL", "NETWORK", "CLOCK", "SETTINGS", "ABOUT", "DEVICES"];
+const APP_NAMES: [&str; APP_COUNT] = ["FILES", "TERMINAL", "NETWORK", "CLOCK", "SETTINGS", "ABOUT", "DEVICES", "NET MON", "IRQ MON"];
 
 const FILE_PATH_CAPACITY: usize = 192;
 const FILE_NAME_CAPACITY: usize = 64;
@@ -70,7 +72,7 @@ struct DisplayMode {
 const DISPLAY_MODES: [DisplayMode; 3] = [
     DisplayMode { width: 1024, height: 768, aspect: "4:3 ASPECT", quality: "STANDARD" },
     DisplayMode { width: 1280, height: 720, aspect: "16:9 ASPECT", quality: "HD READY" },
-    DisplayMode { width: 1366, height: 768, aspect: "16:9 ASPECT", quality: "WIDE HD" },
+    DisplayMode { width: 1360, height: 768, aspect: "16:9 ASPECT", quality: "WIDE HD" },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -352,9 +354,25 @@ pub(super) fn run(framebuffer: &Framebuffer, memory_summary: Option<(MemoryStats
     }
     crate::graphics::present();
 
+    // The startup DHCP exchange is synchronous and waits for PIT ticks. Run it
+    // only after the first desktop frame is visible; interrupts were enabled at
+    // the beginning of run(), so the bounded timeout can now make progress.
+    if net::is_ready() && config::current().use_dhcp {
+        crate::serial_write("Desktop first frame presented. Requesting DHCP lease...\r\n");
+        match net::acquire_dhcp() {
+            Ok(()) => crate::serial_write("DHCP lease acquired during startup.\r\n"),
+            Err(error) => {
+                crate::serial_write("DHCP startup request failed; retaining the QEMU fallback profile: ");
+                crate::serial_write(error);
+                crate::serial_write("\r\n");
+            }
+        }
+    }
+
     // The UI clock is displayed to minute precision. Refreshing every second
     // used to repaint the whole Clock/Network panel and caused visible flashing.
     let mut last_dynamic_minute = interrupts::timer_ticks() / 6_000;
+    let mut last_monitor_tick = interrupts::timer_ticks() / 10;
     loop {
         let window_before_input = state.open_window;
         let system_menu_before_input = state.system_menu_open;
@@ -364,8 +382,12 @@ pub(super) fn run(framebuffer: &Framebuffer, memory_summary: Option<(MemoryStats
             && state.open_window == Some(APP_CLOCK)
             && !state.system_menu_open;
         last_dynamic_minute = now_minute;
+        let monitor_open = matches!(state.open_window, Some(APP_NETMON | APP_IRQMON)) && !state.system_menu_open;
+        let monitor_tick = interrupts::timer_ticks() / 10;
+        let monitor_refresh = monitor_open && monitor_tick != last_monitor_tick;
+        if monitor_tick != last_monitor_tick { last_monitor_tick = monitor_tick; }
         let mut force_full_repaint = false;
-        let mut repaint = false;
+        let mut repaint = monitor_refresh;
         let mut dock_repaint = false;
         let mut cursor_moved = false;
         let mut launch_terminal = false;
@@ -653,6 +675,8 @@ pub(super) fn run(framebuffer: &Framebuffer, memory_summary: Option<(MemoryStats
                     b'S' => { state.selected = APP_SETTINGS; state.open_window = Some(APP_SETTINGS); repaint = true; dock_repaint = true; }
                     b'A' => { state.selected = APP_ABOUT; state.open_window = Some(APP_ABOUT); repaint = true; dock_repaint = true; }
                     b'D' => { state.selected = APP_DEVICES; state.open_window = Some(APP_DEVICES); state.devices_page = 0; repaint = true; dock_repaint = true; }
+                    b'M' => { state.selected = APP_NETMON; state.open_window = Some(APP_NETMON); repaint = true; dock_repaint = true; }
+                    b'I' => { state.selected = APP_IRQMON; state.open_window = Some(APP_IRQMON); repaint = true; dock_repaint = true; }
                     b'X' => { state.system_menu_open = true; state.system_menu_selected = 0; repaint = true; }
                     _ => {}
                 },
@@ -1539,7 +1563,7 @@ fn format_clock(buffer: &mut [u8; 24]) -> &str {
 fn dock_label_rect(fb: &Framebuffer, selected: usize) -> (usize, usize, usize, usize) {
     let width = fb.width as usize;
     let height = fb.height as usize;
-    let compact = width < 640;
+    let compact = width < 700;
     let slot_w = if compact { 44 } else { 68 };
     let padding = if compact { 8 } else { 16 };
     let dock_h = if compact { 62 } else { 78 };
@@ -1599,7 +1623,7 @@ fn restore_dock_label_background(fb: &Framebuffer, background: &mut DockLabelBac
 fn draw_dock(fb: &Framebuffer, selected: usize) {
     let width = fb.width as usize;
     let height = fb.height as usize;
-    let compact = width < 640;
+    let compact = width < 700;
     let slot_w = if compact { 44 } else { 68 };
     let padding = if compact { 8 } else { 16 };
     let dock_h = if compact { 62 } else { 78 };
@@ -1712,6 +1736,28 @@ fn draw_app_icon(fb: &Framebuffer, app: usize, x: usize, y: usize, size: usize) 
             }
             crate::draw_text(fb, x + size / 3, y + size / 2 - 3, "PCI", 1, color(fb, 248, 254, 255));
         }
+        APP_NETMON => {
+            let cx = (x + size / 2) as i32;
+            let cy = (y + size / 2) as i32;
+            fill_circle(fb, cx, cy, (size / 2) as i32, color(fb, 15, 81, 104));
+            draw_thick_line(fb, cx, y as i32 + size as i32 / 4, x as i32 + size as i32 / 4, y as i32 + size as i32 * 3 / 4, 2, color(fb, 117, 242, 255));
+            draw_thick_line(fb, cx, y as i32 + size as i32 / 4, x as i32 + size as i32 * 3 / 4, y as i32 + size as i32 * 3 / 4, 2, color(fb, 117, 242, 255));
+            draw_thick_line(fb, x as i32 + size as i32 / 4, y as i32 + size as i32 * 3 / 4, x as i32 + size as i32 * 3 / 4, y as i32 + size as i32 * 3 / 4, 2, color(fb, 117, 242, 255));
+            fill_circle(fb, cx, y as i32 + size as i32 / 4, (size / 10).max(2) as i32, color(fb, 220, 255, 251));
+            fill_circle(fb, x as i32 + size as i32 / 4, y as i32 + size as i32 * 3 / 4, (size / 10).max(2) as i32, color(fb, 220, 255, 251));
+            fill_circle(fb, x as i32 + size as i32 * 3 / 4, y as i32 + size as i32 * 3 / 4, (size / 10).max(2) as i32, color(fb, 220, 255, 251));
+        }
+        APP_IRQMON => {
+            rounded_rect(fb, x, y, size, size, r, color(fb, 34, 47, 78));
+            let center = (y + size / 2) as i32;
+            let step = (size / 8).max(3) as i32;
+            let points = [0, 1, 1, -1, -2, 2, 0, 0];
+            for index in 0..points.len() - 1 {
+                let x1 = x as i32 + size as i32 / 10 + index as i32 * step;
+                let x2 = x1 + step;
+                draw_thick_line(fb, x1, center + points[index] * step, x2, center + points[index + 1] * step, 2, color(fb, 139, 229, 255));
+            }
+        }
         _ => {
             rounded_rect(fb, x, y, size, size, r, color(fb, 12, 52, 89));
             rounded_rect(fb, x + 2, y + 2, size.saturating_sub(4), size.saturating_sub(4), r.saturating_sub(1), color(fb, 27, 125, 167));
@@ -1766,7 +1812,9 @@ fn draw_app_window(fb: &Framebuffer, app: usize, memory_summary: Option<(MemoryS
             rounded_rect(fb, content_x, y + 95, content_w, 48, 9, color(fb, 17, 31, 49));
             fill_circle(fb, (content_x + 17) as i32, (y + 119) as i32, 4, color(fb, if net::is_ready() { 98 } else { 255 }, if net::is_ready() { 229 } else { 152 }, if net::is_ready() { 178 } else { 145 }));
             crate::draw_text(fb, content_x + 31, y + 113, status_text, 1, color(fb, 239, 247, 255));
-            crate::draw_text(fb, content_x + content_w.saturating_sub(132), y + 113, "QEMU E1000", 1, color(fb, 142, 171, 205));
+            let backend = crate::net::backend_name();
+            let backend_x = content_x + content_w.saturating_sub(backend.len() * 6);
+            crate::draw_text(fb, backend_x, y + 113, backend, 1, color(fb, 142, 171, 205));
             let gap = 10;
             let card_w = content_w.saturating_sub(gap) / 2;
             if let Some(info) = net::info() {
@@ -1798,6 +1846,12 @@ fn draw_app_window(fb: &Framebuffer, app: usize, memory_summary: Option<(MemoryS
             crate::draw_text(fb, content_x + 66, y + 367, tx_text, 1, color(fb, 225, 237, 252));
             crate::draw_text(fb, content_x + 180, y + 367, "RX FRAMES:", 1, color(fb, 119, 147, 183));
             crate::draw_text(fb, content_x + 246, y + 367, rx_text, 1, color(fb, 225, 237, 252));
+        }
+        APP_NETMON => {
+            draw_network_monitor_panel(fb, x, y, win_w);
+        }
+        APP_IRQMON => {
+            draw_interrupt_monitor_panel(fb, x, y, win_w);
         }
         APP_CLOCK => {
             draw_app_sidebar(fb, x + 12, y + 48, 132, win_h.saturating_sub(60), "CLOCK", &["LOCAL TIME", "TIMEZONE", "SYNC"], 0);
@@ -1861,7 +1915,7 @@ fn draw_app_window(fb: &Framebuffer, app: usize, memory_summary: Option<(MemoryS
                     draw_stat_card(fb, content_x, y + 101, card_w, 60, "BOOT", "LIMINE", color(fb, 98, 215, 255));
                     draw_stat_card(fb, content_x + card_w + 12, y + 101, card_w, 60, "MEMORY", "PMM / HEAP", color(fb, 103, 230, 183));
                     draw_stat_card(fb, content_x, y + 171, card_w, 60, "INPUT", "PS/2 KEY + MOUSE", color(fb, 255, 199, 108));
-                    draw_stat_card(fb, content_x + card_w + 12, y + 171, card_w, 60, "NETWORK", "E1000 / IPV4", color(fb, 188, 145, 255));
+                    draw_stat_card(fb, content_x + card_w + 12, y + 171, card_w, 60, "NETWORK", "VIRTIO / E1000", color(fb, 188, 145, 255));
                     crate::draw_text(fb, content_x, y + 253, "SHELL, VFS, XVDISKFS, CLOCK AND TASKING PROTOTYPE.", 1, color(fb, 162, 184, 215));
                     crate::draw_text(fb, content_x, y + 274, "APPS RUN IN KERNEL SPACE; PROCESS ISOLATION IS NOT PRESENT.", 1, color(fb, 255, 190, 137));
                 }
@@ -1894,6 +1948,98 @@ fn draw_app_window(fb: &Framebuffer, app: usize, memory_summary: Option<(MemoryS
     let _ = memory_summary;
 }
 
+fn draw_network_monitor_panel(fb: &Framebuffer, x: usize, y: usize, win_w: usize) {
+    let content_x = x + 24;
+    let content_w = win_w.saturating_sub(48);
+    draw_page_heading(fb, content_x, y + 56, "NETWORK MONITOR", "Live Ethernet transport and IPv4 packet counters.");
+
+    let info = crate::net::info();
+    let connected = info.map(|item| item.link_up).unwrap_or(false);
+    rounded_rect(fb, content_x, y + 101, content_w, 44, 9, color(fb, 17, 31, 49));
+    fill_circle(fb, (content_x + 18) as i32, (y + 123) as i32, 4,
+        color(fb, if connected { 98 } else { 255 }, if connected { 229 } else { 152 }, if connected { 178 } else { 145 }));
+    crate::draw_text(fb, content_x + 32, y + 117,
+        if connected { "LINK UP" } else if crate::net::is_ready() { "LINK DOWN" } else { "NETWORK OFFLINE" },
+        1, color(fb, 239, 247, 255));
+    let backend = crate::net::backend_name();
+    let backend_x = content_x + content_w.saturating_sub(backend.len() * 6 + 12);
+    crate::draw_text(fb, backend_x, y + 117, backend, 1, color(fb, 141, 185, 218));
+
+    let stats = crate::net::statistics();
+    let mut tx_buffer = [0u8; 24];
+    let mut rx_buffer = [0u8; 24];
+    let mut tx_error_buffer = [0u8; 24];
+    let mut rx_drop_buffer = [0u8; 24];
+    let tx_text = push_decimal_text(&mut tx_buffer, stats.tx_frames);
+    let rx_text = push_decimal_text(&mut rx_buffer, stats.rx_frames);
+    let tx_error_text = push_decimal_text(&mut tx_error_buffer, stats.tx_errors);
+    let rx_drop_text = push_decimal_text(&mut rx_drop_buffer, stats.rx_drops);
+    let gap = 10;
+    let card_w = content_w.saturating_sub(gap) / 2;
+    draw_stat_card(fb, content_x, y + 157, card_w, 61, "TX FRAMES", tx_text, color(fb, 98, 215, 255));
+    draw_stat_card(fb, content_x + card_w + gap, y + 157, card_w, 61, "RX FRAMES", rx_text, color(fb, 103, 230, 183));
+    draw_stat_card(fb, content_x, y + 228, card_w, 61, "TX ERRORS", tx_error_text, color(fb, 255, 174, 150));
+    draw_stat_card(fb, content_x + card_w + gap, y + 228, card_w, 61, "RX DROPS", rx_drop_text, color(fb, 255, 201, 112));
+
+    if let Some(info) = info {
+        let mac = format_mac(&info.mac);
+        let ip = format_ipv4(info.local_ip);
+        let gateway = format_ipv4(info.gateway);
+        crate::draw_text(fb, content_x, y + 310, "MAC:", 1, color(fb, 125, 151, 188));
+        crate::draw_text(fb, content_x + 42, y + 310, bytes_text(&mac), 1, color(fb, 225, 237, 252));
+        crate::draw_text(fb, content_x + 190, y + 310, "IPV4:", 1, color(fb, 125, 151, 188));
+        crate::draw_text(fb, content_x + 232, y + 310, bytes_text(&ip), 1, color(fb, 225, 237, 252));
+        crate::draw_text(fb, content_x, y + 334, "GATEWAY:", 1, color(fb, 125, 151, 188));
+        crate::draw_text(fb, content_x + 60, y + 334, bytes_text(&gateway), 1, color(fb, 225, 237, 252));
+        crate::draw_text(fb, content_x + 190, y + 334, if info.dhcp { "DHCP LEASE" } else { "STATIC CONFIG" }, 1, color(fb, 143, 218, 194));
+    } else {
+        crate::draw_text(fb, content_x, y + 318, "NO ACTIVE NETWORK BACKEND.", 1, color(fb, 255, 174, 160));
+    }
+    crate::draw_text(fb, content_x, y + 367, "RX/TX IS POLLED; NETWORK IRQ COMPLETION IS NOT ENABLED.", 1, color(fb, 125, 151, 188));
+}
+
+fn draw_interrupt_monitor_panel(fb: &Framebuffer, x: usize, y: usize, win_w: usize) {
+    let content_x = x + 24;
+    let content_w = win_w.saturating_sub(48);
+    draw_page_heading(fb, content_x, y + 56, "INTERRUPT MONITOR", "Legacy PIC fallback or ACPI-routed single-core xAPIC.");
+
+    let apic_stats = crate::apic::stats();
+    let keyboard_ready = crate::interrupts::keyboard_is_initialized();
+    rounded_rect(fb, content_x, y + 101, content_w, 44, 9, color(fb, 17, 31, 49));
+    fill_circle(fb, (content_x + 18) as i32, (y + 123) as i32, 4,
+        color(fb, if apic_stats.active { 98 } else { 255 }, if apic_stats.active { 229 } else { 201 }, if apic_stats.active { 178 } else { 112 }));
+    crate::draw_text(fb, content_x + 32, y + 117, crate::interrupts::interrupt_mode_name(), 1, color(fb, 239, 247, 255));
+    let mut timer_buffer = [0u8; 24];
+    let mut dropped_buffer = [0u8; 24];
+    let mut apic_id_buffer = [0u8; 24];
+    let mut ioapic_buffer = [0u8; 24];
+    let timer_text = push_decimal_text(&mut timer_buffer, crate::interrupts::timer_ticks());
+    let dropped_text = push_decimal_text(&mut dropped_buffer, crate::interrupts::keyboard_dropped_scancodes());
+    let apic_id_text = push_decimal_text(&mut apic_id_buffer, apic_stats.local_apic_id as u64);
+    let ioapic_text = push_decimal_text(&mut ioapic_buffer, apic_stats.io_apics as u64);
+    let gap = 10;
+    let card_w = content_w.saturating_sub(gap) / 2;
+    draw_stat_card(fb, content_x, y + 157, card_w, 61, "PIT TICKS", timer_text, color(fb, 98, 215, 255));
+    draw_stat_card(fb, content_x + card_w + gap, y + 157, card_w, 61, "DROPPED SCANCODES", dropped_text, color(fb, 255, 201, 112));
+    draw_stat_card(fb, content_x, y + 228, card_w, 61, "LOCAL APIC ID", if apic_stats.active { apic_id_text } else { "N/A" }, color(fb, 103, 230, 183));
+    draw_stat_card(fb, content_x + card_w + gap, y + 228, card_w, 61, "I/O APICS", if apic_stats.active { ioapic_text } else { "N/A" }, color(fb, 190, 150, 255));
+
+    crate::draw_text(fb, content_x, y + 310, if keyboard_ready { "PS/2 KEYBOARD IRQ1: ENABLED" } else { "PS/2 KEYBOARD IRQ1: UNAVAILABLE" }, 1, color(fb, 225, 237, 252));
+    if apic_stats.active {
+        let mut timer_gsi = [0u8; 24];
+        let mut keyboard_gsi = [0u8; 24];
+        let timer_gsi_text = push_decimal_text(&mut timer_gsi, apic_stats.timer_gsi as u64);
+        let keyboard_gsi_text = push_decimal_text(&mut keyboard_gsi, apic_stats.keyboard_gsi as u64);
+        crate::draw_text(fb, content_x, y + 334, "IOAPIC PIT GSI:", 1, color(fb, 125, 151, 188));
+        crate::draw_text(fb, content_x + 102, y + 334, timer_gsi_text, 1, color(fb, 225, 237, 252));
+        crate::draw_text(fb, content_x + 150, y + 334, "KEYBOARD GSI:", 1, color(fb, 125, 151, 188));
+        crate::draw_text(fb, content_x + 246, y + 334, keyboard_gsi_text, 1, color(fb, 225, 237, 252));
+    } else {
+        crate::draw_text(fb, content_x, y + 334, "ACPI MADT / IOAPIC ROUTING UNAVAILABLE; PIC FALLBACK ACTIVE.", 1, color(fb, 255, 201, 112));
+    }
+    crate::draw_text(fb, content_x, y + 367, "LOCAL APIC TIMER MASKED; PIT REMAINS THE SYSTEM TICK.", 1, color(fb, 125, 151, 188));
+}
+
 fn draw_devices_panel(fb: &Framebuffer, state: &DesktopState) {
     let (x, y, win_w, _win_h) = app_window_geometry(fb);
     let content_x = x + 24;
@@ -1911,7 +2057,7 @@ fn draw_devices_panel(fb: &Framebuffer, state: &DesktopState) {
     draw_stat_card(fb, content_x + card_w + card_gap, y + 101, card_w, 55, "STORAGE", if crate::virtio_blk::is_ready() {
         "VIRTIO-BLK"
     } else if crate::ata::is_ready() { "ATA PIO" } else { "NOT READY" }, color(fb, 103, 230, 183));
-    draw_stat_card(fb, content_x + (card_w + card_gap) * 2, y + 101, card_w, 55, "NETWORK", if crate::net::is_ready() { "E1000 READY" } else { "NOT READY" }, color(fb, 255, 201, 112));
+    draw_stat_card(fb, content_x + (card_w + card_gap) * 2, y + 101, card_w, 55, "NETWORK", if crate::virtio_net::is_ready() { "VIRTIO READY" } else if crate::net::is_ready() { "E1000 READY" } else { "NOT READY" }, color(fb, 255, 201, 112));
 
     let list_y = y + 169;
     crate::draw_text(fb, content_x, list_y, "BUS:DEVICE.FN   VENDOR:DEVICE   CLASS", 1, color(fb, 125, 158, 194));
@@ -2752,7 +2898,7 @@ fn draw_settings_panel(fb: &Framebuffer, state: &DesktopState) {
         let resolution_label = match index {
             0 => "1024 x 768",
             1 => "1280 x 720",
-            _ => "1366 x 768",
+            _ => "1360 x 768",
         };
         let title_x = rect.x + rect.width.saturating_sub(resolution_label.len() * 6) / 2;
         crate::draw_text(fb, title_x, rect.y + 13, resolution_label, 1, color(fb, 240, 247, 255));
@@ -2879,6 +3025,14 @@ fn set_qemu_vbe_mode(
     framebuffer_address: *mut u8,
     hhdm_offset: Option<u64>,
 ) -> Result<*mut u8, DisplayNotice> {
+    // QEMU/Bochs VBE requires an 8-pixel-aligned horizontal resolution.
+    // Reject invalid profiles before touching the adapter or remapping VRAM.
+    if mode.width == 0 || mode.height == 0 || mode.width % 8 != 0
+        || mode.width > u16::MAX as usize || mode.height > u16::MAX as usize
+    {
+        return Err(DisplayNotice::Rejected);
+    }
+
     let id = vbe_read_register(VBE_INDEX_ID);
     if !(VBE_ID_MIN..=VBE_ID_MAX).contains(&id) {
         return Err(DisplayNotice::Unsupported);
@@ -2920,6 +3074,11 @@ fn set_qemu_vbe_mode(
 }
 
 fn vbe_program_mode(width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 || width % 8 != 0
+        || width > u16::MAX as usize || height > u16::MAX as usize
+    {
+        return false;
+    }
     unsafe {
         vbe_write_register(VBE_INDEX_ENABLE, 0);
         vbe_write_register(VBE_INDEX_XRES, width as u16);
@@ -2963,7 +3122,7 @@ fn draw_label_value(fb: &Framebuffer, x: usize, y: usize, label: &str, value: &s
 
 fn dock_hit_test(width: usize, height: usize, x: i32, y: i32) -> Option<usize> {
     if x < 0 || y < 0 { return None; }
-    let compact = width < 640;
+    let compact = width < 700;
     let slot_w = if compact { 44 } else { 68 };
     let padding = if compact { 8 } else { 16 };
     let dock_h = if compact { 62 } else { 78 };

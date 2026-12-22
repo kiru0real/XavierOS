@@ -253,6 +253,27 @@ pub fn physical_to_virtual(physical_address: u64) -> Option<*mut u8> {
     offset.checked_add(physical_address).map(|address| address as *mut u8)
 }
 
+/// Validate a Limine HHDM virtual pointer and recover its physical address.
+///
+/// Base revision 4 and newer return the RSDP pointer already translated through
+/// HHDM. Keeping this inverse helper separate avoids accidentally adding the
+/// HHDM offset twice. It validates the arithmetic/range only; it cannot prove
+/// that arbitrary memory is safe to dereference.
+pub fn hhdm_virtual_to_physical(virtual_address: u64) -> Option<u64> {
+    if !unsafe { read_volatile(addr_of!(INITIALIZED)) } {
+        return None;
+    }
+    let offset = unsafe { read_volatile(addr_of!(HHDM_OFFSET)) };
+    if offset == 0 {
+        return None;
+    }
+    let physical = virtual_address.checked_sub(offset)?;
+    if physical >= MAX_MANAGED_BYTES {
+        return None;
+    }
+    Some(physical)
+}
+
 
 /// Map a physical MMIO range into Limine's higher-half direct-map address space.
 ///
