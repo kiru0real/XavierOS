@@ -8,7 +8,7 @@
 
 [![Лицензия: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Платформа](https://img.shields.io/badge/Platform-x86__64%20%2B%20QEMU-informational)](#сборка-и-запуск)
-[![Статус](https://img.shields.io/badge/Status-0.2.6%20Pre--release-orange)](#статус-и-ограничения)
+[![Статус](https://img.shields.io/badge/Status-0.2.6%20Release-green)](#статус-и-ограничения)
 
 **Текущая версия: `0.2.6`**
 
