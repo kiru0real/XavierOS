@@ -1,4 +1,4 @@
-//! XavierOS in-kernel desktop and login manager for v0.2.6.
+//! XavierOS in-kernel desktop and login manager for v0.2.7.
 //!
 //! This module provides the framebuffer compositor, desktop windows, file manager,
 //! system actions, and application panels. Applications still run in kernel space;
@@ -26,7 +26,7 @@ const APP_ABOUT: usize = 5;
 const APP_DEVICES: usize = 6;
 const APP_NETMON: usize = 7;
 const APP_IRQMON: usize = 8;
-const BUILD_LABEL: &str = "XAVIEROS 0.2.6";
+const BUILD_LABEL: &str = "XAVIEROS 0.2.7";
 const WALLPAPER_WIDTH: usize = 1470;
 const WALLPAPER_HEIGHT: usize = 904;
 // RGB24 pixels generated from the user-supplied wallpaper. Keeping the image as
@@ -45,6 +45,8 @@ const MENU_BACKDROP_X: usize = 0;
 const MENU_BACKDROP_Y: usize = 42;
 const MENU_BACKDROP_WIDTH: usize = 244;
 const MENU_BACKDROP_HEIGHT: usize = 336;
+const DOCK_BACKDROP_WIDTH: usize = 660;
+const DOCK_BACKDROP_HEIGHT: usize = 96;
 
 // Saved underlays let the compositor restore only the window/menu rectangle.
 // Repainting ordinary UI states must never rescale the full-screen wallpaper.
@@ -60,6 +62,13 @@ static mut MENU_BACKDROP_PIXELS: [u32; MENU_BACKDROP_WIDTH * MENU_BACKDROP_HEIGH
 static mut MENU_BACKDROP_W: usize = 0;
 static mut MENU_BACKDROP_H: usize = 0;
 static mut MENU_BACKDROP_VALID: bool = false;
+static mut DOCK_BACKDROP_PIXELS: [u32; DOCK_BACKDROP_WIDTH * DOCK_BACKDROP_HEIGHT] =
+    [0; DOCK_BACKDROP_WIDTH * DOCK_BACKDROP_HEIGHT];
+static mut DOCK_BACKDROP_X: usize = 0;
+static mut DOCK_BACKDROP_Y: usize = 0;
+static mut DOCK_BACKDROP_W: usize = 0;
+static mut DOCK_BACKDROP_H: usize = 0;
+static mut DOCK_BACKDROP_VALID: bool = false;
 
 #[derive(Clone, Copy)]
 struct DisplayMode {
@@ -323,9 +332,9 @@ pub(super) fn run(framebuffer: &Framebuffer, memory_summary: Option<(MemoryStats
     }
     if let Some(backbuffer) = crate::graphics::initialize(&active_framebuffer) {
         active_framebuffer = backbuffer;
-        crate::serial_write("Renderer V2 initialized: RAM backbuffer with 32x32 dirty tiles.\r\n");
+        crate::serial_write("Renderer V3 initialized: antialiased geometry, bounded glass blur, and 32x32 dirty tiles.\r\n");
     } else {
-        crate::serial_write("Renderer V2 unavailable for this framebuffer; using direct rendering.\r\n");
+        crate::serial_write("Renderer V3 unavailable for this framebuffer; using direct rendering without backbuffer effects.\r\n");
     }
     let mut state = DesktopState {
         selected: APP_TERMINAL,
@@ -1224,9 +1233,13 @@ fn render_desktop(
     memory_summary: Option<(MemoryStats, bool)>,
     dock_label_background: &mut DockLabelBackground,
 ) {
+    // A full wallpaper repaint invalidates any cached dock underlay from the prior frame.
+    unsafe { DOCK_BACKDROP_VALID = false; }
     draw_wallpaper(fb);
     if let Some(app) = state.open_window {
         save_window_backdrop(fb);
+        let (window_x, window_y, window_width, window_height) = app_window_geometry(fb);
+        let _ = crate::graphics::blur_rect(fb, window_x, window_y, window_width, window_height, 3);
         draw_app_window(fb, app, memory_summary, state);
     }
     draw_menu_bar(fb, state.mouse_ready);
@@ -1245,9 +1258,12 @@ fn draw_desktop_chrome(fb: &Framebuffer, state: &DesktopState, dock_label_backgr
 
 fn render_window_only(fb: &Framebuffer, state: &DesktopState, memory_summary: Option<(MemoryStats, bool)>) {
     if let Some(app) = state.open_window {
-        // draw_app_window paints an opaque rounded window frame before its content,
-        // replacing the previous frame in place. Restoring the wallpaper first
-        // produced a visible flash on every file/action update.
+        // Restore the original underlay before reapplying blur; otherwise repeated window
+        // updates would progressively blur the previous glass frame.
+        restore_window_backdrop(fb);
+        save_window_backdrop(fb);
+        let (window_x, window_y, window_width, window_height) = app_window_geometry(fb);
+        let _ = crate::graphics::blur_rect(fb, window_x, window_y, window_width, window_height, 3);
         draw_app_window(fb, app, memory_summary, state);
     }
 }
@@ -1496,8 +1512,11 @@ fn draw_system_menu(fb: &Framebuffer, selected: usize) {
     let w = 224usize;
     let row_h = 34usize;
     let h = 49 + row_h * SYSTEM_MENU_ITEMS.len();
-    rounded_rect(fb, x + 3, y + 5, w, h, 10, color(fb, 3, 5, 12));
-    rounded_rect(fb, x, y, w, h, 10, color(fb, 22, 31, 51));
+    let _ = crate::graphics::blur_rect(fb, x, y, w, h, 4);
+    crate::graphics::fill_rounded_rect_alpha(fb, x + 3, y + 5, w, h, 10, color(fb, 3, 5, 12), 125);
+    crate::graphics::fill_rounded_rect_alpha(fb, x, y, w, h, 10, color(fb, 45, 62, 88), 194);
+    crate::graphics::fill_rounded_rect_alpha(fb, x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2), 9, color(fb, 23, 35, 56), 155);
+    crate::graphics::fill_rect_alpha(fb, x + 12, y + 4, w.saturating_sub(24), 1, color(fb, 205, 224, 245), 108);
     crate::draw_text(fb, x + 14, y + 12, "XAVIEROS SYSTEM", 1, color(fb, 100, 220, 255));
     for (i, item) in SYSTEM_MENU_ITEMS.iter().enumerate() {
         let row_y = y + 31 + i * row_h;
@@ -1620,6 +1639,50 @@ fn restore_dock_label_background(fb: &Framebuffer, background: &mut DockLabelBac
     background.valid = false;
 }
 
+fn restore_dock_glass_backdrop(fb: &Framebuffer) {
+    unsafe {
+        if !DOCK_BACKDROP_VALID { return; }
+        let x = DOCK_BACKDROP_X;
+        let y = DOCK_BACKDROP_Y;
+        let width = DOCK_BACKDROP_W.min((fb.width as usize).saturating_sub(x));
+        let height = DOCK_BACKDROP_H.min((fb.height as usize).saturating_sub(y));
+        let cache = core::ptr::addr_of!(DOCK_BACKDROP_PIXELS).cast::<u32>();
+        let backbuffer = crate::graphics::is_backbuffer_view(fb);
+        for row_index in 0..height {
+            let destination = fb.address.add((y + row_index) * fb.pitch as usize).cast::<u32>();
+            for column in 0..width {
+                let value = core::ptr::read(cache.add(row_index * DOCK_BACKDROP_WIDTH + column));
+                if backbuffer { destination.add(x + column).write(value); }
+                else { core::ptr::write_volatile(destination.add(x + column), value); }
+            }
+        }
+        crate::graphics::mark_rect(fb, x, y, width, height);
+        DOCK_BACKDROP_VALID = false;
+    }
+}
+
+fn save_dock_glass_backdrop(fb: &Framebuffer, x: usize, y: usize, width: usize, height: usize) {
+    let width = width.min(DOCK_BACKDROP_WIDTH).min((fb.width as usize).saturating_sub(x));
+    let height = height.min(DOCK_BACKDROP_HEIGHT).min((fb.height as usize).saturating_sub(y));
+    if width == 0 || height == 0 { return; }
+    unsafe {
+        DOCK_BACKDROP_VALID = false;
+        DOCK_BACKDROP_X = x;
+        DOCK_BACKDROP_Y = y;
+        DOCK_BACKDROP_W = width;
+        DOCK_BACKDROP_H = height;
+        let cache = core::ptr::addr_of_mut!(DOCK_BACKDROP_PIXELS).cast::<u32>();
+        for row_index in 0..height {
+            let source = fb.address.add((y + row_index) * fb.pitch as usize).cast::<u32>();
+            for column in 0..width {
+                core::ptr::write(cache.add(row_index * DOCK_BACKDROP_WIDTH + column),
+                    core::ptr::read_volatile(source.add(x + column)));
+            }
+        }
+        DOCK_BACKDROP_VALID = true;
+    }
+}
+
 fn draw_dock(fb: &Framebuffer, selected: usize) {
     let width = fb.width as usize;
     let height = fb.height as usize;
@@ -1631,12 +1694,16 @@ fn draw_dock(fb: &Framebuffer, selected: usize) {
     let dock_x = width.saturating_sub(dock_w) / 2;
     let dock_y = height.saturating_sub(dock_h + 18);
 
-    // Layered dark glass, a subtle cool rim, and a fine top-edge reflection.
-    rounded_rect(fb, dock_x + 3, dock_y + 6, dock_w, dock_h, 19, color(fb, 2, 5, 13));
-    rounded_rect(fb, dock_x, dock_y, dock_w, dock_h, 18, color(fb, 12, 19, 34));
-    rounded_rect(fb, dock_x + 2, dock_y + 2, dock_w.saturating_sub(4), dock_h.saturating_sub(4), 16, color(fb, 25, 35, 53));
-    crate::fill_rect(fb, dock_x + 22, dock_y + 3, dock_w.saturating_sub(44), 1, color(fb, 101, 137, 169));
-    crate::fill_rect(fb, dock_x + 18, dock_y + dock_h - 3, dock_w.saturating_sub(36), 1, color(fb, 40, 62, 85));
+    // Restore the prior underlay before saving and blurring it again. This keeps glass
+    // redraws deterministic instead of repeatedly blurring/blending the previous Dock.
+    restore_dock_glass_backdrop(fb);
+    save_dock_glass_backdrop(fb, dock_x, dock_y, dock_w, dock_h);
+    let _ = crate::graphics::blur_rect(fb, dock_x, dock_y, dock_w, dock_h, 3);
+    crate::graphics::fill_rounded_rect_alpha(fb, dock_x + 3, dock_y + 5, dock_w, dock_h, 18, color(fb, 5, 10, 21), 125);
+    crate::graphics::fill_rounded_rect_alpha(fb, dock_x, dock_y, dock_w, dock_h, 18, color(fb, 94, 125, 163), 105);
+    crate::graphics::fill_rounded_rect_alpha(fb, dock_x + 2, dock_y + 2, dock_w.saturating_sub(4), dock_h.saturating_sub(4), 16, color(fb, 18, 30, 49), 145);
+    crate::graphics::fill_rect_alpha(fb, dock_x + 22, dock_y + 3, dock_w.saturating_sub(44), 1, color(fb, 214, 231, 249), 112);
+    crate::graphics::fill_rect_alpha(fb, dock_x + 18, dock_y + dock_h - 3, dock_w.saturating_sub(36), 1, color(fb, 72, 101, 133), 150);
 
     for index in 0..APP_COUNT {
         let slot_x = dock_x + padding + index * slot_w;
@@ -1773,11 +1840,11 @@ fn draw_app_icon(fb: &Framebuffer, app: usize, x: usize, y: usize, size: usize) 
 fn draw_app_window(fb: &Framebuffer, app: usize, memory_summary: Option<(MemoryStats, bool)>, state: &DesktopState) {
     let width = fb.width as usize;
     let (x, y, win_w, win_h) = app_window_geometry(fb);
-    rounded_rect(fb, x + 5, y + 8, win_w, win_h, 13, color(fb, 5, 8, 19));
-    rounded_rect(fb, x, y, win_w, win_h, 13, color(fb, 23, 31, 52));
-    rounded_rect(fb, x + 1, y + 1, win_w.saturating_sub(2), win_h.saturating_sub(2), 12, color(fb, 16, 24, 43));
-    rounded_rect(fb, x, y, win_w, 38, 12, color(fb, 36, 46, 68));
-    crate::fill_rect(fb, x, y + 26, win_w, 12, color(fb, 36, 46, 68));
+    crate::graphics::fill_rounded_rect_alpha(fb, x + 5, y + 8, win_w, win_h, 13, color(fb, 5, 8, 19), 125);
+    crate::graphics::fill_rounded_rect_alpha(fb, x, y, win_w, win_h, 13, color(fb, 31, 43, 64), 208);
+    crate::graphics::fill_rounded_rect_alpha(fb, x + 1, y + 1, win_w.saturating_sub(2), win_h.saturating_sub(2), 12, color(fb, 16, 24, 43), 178);
+    crate::graphics::fill_rounded_rect_alpha(fb, x, y, win_w, 38, 12, color(fb, 91, 118, 151), 158);
+    crate::graphics::fill_rect_alpha(fb, x, y + 26, win_w, 12, color(fb, 44, 61, 84), 160);
     fill_circle(fb, (x + 18) as i32, (y + 19) as i32, 5, color(fb, 255, 97, 111));
     fill_circle(fb, (x + 35) as i32, (y + 19) as i32, 5, color(fb, 255, 192, 79));
     fill_circle(fb, (x + 52) as i32, (y + 19) as i32, 5, color(fb, 91, 224, 147));
@@ -3298,28 +3365,11 @@ fn unpack_channel(pixel: u32, size: u8, shift: u8) -> u8 {
 }
 
 fn rounded_rect(fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize, radius: usize, shade: u32) {
-    if w == 0 || h == 0 { return; }
-    let r = radius.min(w / 2).min(h / 2);
-    if r == 0 { crate::fill_rect(fb, x, y, w, h, shade); return; }
-    crate::fill_rect(fb, x + r, y, w.saturating_sub(2 * r), h, shade);
-    crate::fill_rect(fb, x, y + r, w, h.saturating_sub(2 * r), shade);
-    fill_circle(fb, (x + r) as i32, (y + r) as i32, r as i32, shade);
-    fill_circle(fb, (x + w - r - 1) as i32, (y + r) as i32, r as i32, shade);
-    fill_circle(fb, (x + r) as i32, (y + h - r - 1) as i32, r as i32, shade);
-    fill_circle(fb, (x + w - r - 1) as i32, (y + h - r - 1) as i32, r as i32, shade);
+    crate::graphics::fill_rounded_rect_aa(fb, x, y, w, h, radius, shade);
 }
 
 fn fill_circle(fb: &Framebuffer, cx: i32, cy: i32, radius: i32, shade: u32) {
-    if radius <= 0 { return; }
-    let squared = radius * radius;
-    for dy in -radius..=radius {
-        let remaining = squared - dy * dy;
-        if remaining < 0 { continue; }
-        let dx = integer_sqrt(remaining as u32) as i32;
-        let y = cy + dy;
-        if y < 0 { continue; }
-        crate::fill_rect(fb, (cx - dx).max(0) as usize, y as usize, (dx * 2 + 1) as usize, 1, shade);
-    }
+    crate::graphics::fill_circle_aa(fb, cx, cy, radius, shade);
 }
 
 fn draw_thick_line(fb: &Framebuffer, mut x0: i32, mut y0: i32, x1: i32, y1: i32, thickness: i32, shade: u32) {
@@ -3339,23 +3389,6 @@ fn draw_thick_line(fb: &Framebuffer, mut x0: i32, mut y0: i32, x1: i32, y1: i32,
         if twice >= dy { error += dy; x0 += sx; }
         if twice <= dx { error += dx; y0 += sy; }
     }
-}
-
-fn integer_sqrt(value: u32) -> u32 {
-    let mut op = value;
-    let mut result = 0u32;
-    let mut one = 1u32 << 30;
-    while one > op { one >>= 2; }
-    while one != 0 {
-        if op >= result + one {
-            op -= result + one;
-            result = (result >> 1) + one;
-        } else {
-            result >>= 1;
-        }
-        one >>= 2;
-    }
-    result
 }
 
 fn format_ipv4(address: [u8; 4]) -> [u8; 15] {

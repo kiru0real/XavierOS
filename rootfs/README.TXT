@@ -1,16 +1,15 @@
-XAVIEROS 0.2.6
+XAVIEROS 0.2.7
 
 The desktop includes Files, Terminal, Network, Clock, Settings, About,
 Device Manager, Network Monitor (M), and Interrupt Monitor (I).
 Use the mouse if available, or navigate with the keyboard. Press T to open
 Terminal and type DESKTOP to return to the desktop.
 
-Kernel additions in 0.2.6: modern VirtIO Network with E1000 fallback;
-ACPI MADT-based single-core xAPIC/IOAPIC routing with legacy PIC fallback;
-static driver registry; bounded deferred block-I/O queue; network and
-interrupt diagnostics. Network RX/TX and storage I/O remain polled.
+Kernel additions in 0.2.7: Renderer V3 antialiased geometry, translucent
+backdrop-blurred desktop surfaces, and heap allocation-header validation.
+The glass renderer is CPU-only; fonts remain bitmap-based.
 
-Version: 0.2.6
+Version: 0.2.7
 License: MIT
 Limitations: no SMP, preemptive scheduling, Ring 3 process isolation,
 interrupt-driven network/storage completion, USB xHCI, or VirtIO-GPU.

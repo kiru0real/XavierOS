@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.7 — Renderer V3 & Heap Hardening Update
+
+### Added
+- Added Renderer V3 software-graphics primitives: 4×4 coverage antialiasing for rounded rectangles and circles, native-framebuffer alpha blending, and a bounded separable box blur for translucent glass-inspired UI surfaces.
+- Added restrained backdrop blur and translucent rim/highlight layers to application windows, Dock, and the system menu. The blur reads and writes only the RAM backbuffer and caps its radius at six pixels.
+- Added renderer self-tests for antialiased edge coverage, solid rounded-rectangle interiors, and alpha-blend channel values.
+- Added allocation headers with allocation-start, allocation-size, payload-address, and integrity-cookie fields to the kernel heap.
+- Added bounded free-list traversal and range/alignment/order checks to allocation, deallocation, and heap statistics. The heap self-test now probes misaligned deallocation and duplicate-free rejection.
+
+### Fixed and improved
+- Moved the renderer's blur work buffers into statically allocated scratch storage instead of placing multi-kilobyte arrays on a kernel-thread stack.
+- Optimized rounded-rectangle antialiasing so full interior pixels skip the 4×4 coverage loop; only corner regions require subpixel sampling.
+- Prevented blur from reading arbitrary physical/MMIO framebuffers: `blur_rect` accepts only active RAM-backbuffer views and clips work to the framebuffer dimensions.
+- Kept the existing 32×32 dirty-tile presentation path, volatile physical-framebuffer writes, 0.2.6 DHCP-after-first-frame startup ordering, and 1360×768 VBE-compatible resolution profile.
+- Updated release metadata, kernel version strings, rootfs banner, and both README files for 0.2.7 while preserving the escaped `Pre--release` Shields badge segment.
+
+### Limitations
+- Renderer V3 is still a CPU software renderer. It does not provide GPU acceleration, independent retained layer surfaces, hardware page flipping, vblank synchronization, or a full scene graph.
+- Text still uses the existing compact bitmap glyph renderer; the text is not resolution-independent or fully antialiased. A scalable font rasterizer is deferred to a later release.
+- Backdrop blur is a bounded box blur over the RAM backbuffer, not a physically based glass shader. It is unavailable on the direct-framebuffer fallback path and can add CPU cost on large surfaces.
+- The kernel heap cookie is an integrity check for accidental metadata damage, not cryptographic protection. Arbitrary writes from kernel code can still corrupt allocator state or unrelated memory.
+- The heap and renderer remain designed for the current single-core desktop path. The shared blur scratch buffer is not a per-CPU buffer and is not safe for concurrent renderer calls; SMP support is not claimed.
+- Ring 3 process isolation, memory-safe driver isolation, preemptive scheduling, guard pages, heap quarantine, SMP, and crash-safe/journaled storage remain future work.
+- Host-side tests and Python syntax checks do not prove Rust compilation or QEMU runtime. A local `cargo build`/ISO build and QEMU visual test are still required.
+
 ## 0.2.6 — Networking & Interrupts Update
 
 ### Added

@@ -160,14 +160,14 @@ class ReleasePackagingTests(unittest.TestCase):
             source = root / "source.iso"
             source.write_bytes(b"test ISO bytes")
             iso, sums = package_release.package_release(source, root / "dist")
-            self.assertEqual(iso.name, "xavieros-0.2.6.iso")
+            self.assertEqual(iso.name, "xavieros-0.2.7.iso")
             self.assertEqual(iso.read_bytes(), source.read_bytes())
             digest = package_release.sha256_file(iso)
             self.assertEqual(sums.read_text(encoding="ascii"), f"{digest}  {iso.name}\n")
 
 
 class RepositoryShapeTests(unittest.TestCase):
-    def test_desktop_is_wired_for_release_026(self) -> None:
+    def test_desktop_is_wired_for_release_027(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
         interrupts = (ROOT / "src" / "interrupts.rs").read_text(encoding="utf-8")
@@ -178,16 +178,46 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn('"DESKTOP"', main)
         self.assertIn('pub fn initialize_ps2_mouse() -> bool', interrupts)
         self.assertIn('pub fn poll_mouse_packet()', interrupts)
-        self.assertIn('Layered dark glass', desktop)
+        self.assertIn("graphics::fill_rounded_rect_alpha", desktop)
+        self.assertIn("graphics::blur_rect", desktop)
         self.assertIn('APP_FILES', desktop)
         self.assertIn('APP_TERMINAL', desktop)
         self.assertIn('APP_NETWORK', desktop)
         self.assertIn('APP_CLOCK', desktop)
         self.assertIn('APP_SETTINGS', desktop)
         self.assertIn('APP_ABOUT', desktop)
-        self.assertIn('version = "0.2.6"', cargo)
-        self.assertIn('VERSION = "0.2.6"', release)
-        self.assertIn('Current version: `0.2.6`', (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.2.7"', cargo)
+        self.assertIn('VERSION = "0.2.7"', release)
+        self.assertIn('Current version: `0.2.7`', (ROOT / "README.md").read_text(encoding="utf-8"))
+
+    def test_renderer_v3_antialias_and_glass_are_bounded_to_ram_backbuffer(self) -> None:
+        graphics = (ROOT / "src" / "graphics.rs").read_text(encoding="utf-8")
+        desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
+        self.assertIn("pub fn fill_rounded_rect_alpha", graphics)
+        self.assertIn("pub fn fill_circle_aa", graphics)
+        self.assertIn("pub fn blur_rect", graphics)
+        self.assertIn("radius.min(6)", graphics)
+        self.assertIn("!is_backbuffer_view(fb)", graphics)
+        self.assertIn("origin_x.checked_add(fb.width as usize)", graphics)
+        self.assertIn("offset % 4 != 0", graphics)
+        self.assertIn("static mut BLUR_ROW", graphics)
+        self.assertIn("static mut BLUR_COLUMN", graphics)
+        self.assertIn("in_corner_x && in_corner_y", graphics)
+        self.assertIn("graphics::blur_rect(fb, window_x, window_y, window_width, window_height, 3)", desktop)
+        self.assertIn("graphics::blur_rect(fb, dock_x, dock_y, dock_w, dock_h, 3)", desktop)
+        self.assertIn("graphics::fill_rounded_rect_alpha", desktop)
+
+    def test_heap_allocator_checks_headers_ranges_and_bounded_free_list(self) -> None:
+        heap = (ROOT / "src" / "heap.rs").read_text(encoding="utf-8")
+        self.assertIn("const MAX_FREE_BLOCKS", heap)
+        self.assertIn("payload: usize", heap)
+        self.assertIn("cookie: usize", heap)
+        self.assertIn("allocation_cookie(", heap)
+        self.assertIn("header.cookie != allocation_cookie", heap)
+        self.assertIn("visited >= MAX_FREE_BLOCKS", heap)
+        self.assertIn("user % align_of::<AllocationHeader>() != 0", heap)
+        self.assertIn("duplicate free must be rejected", heap)
+        self.assertIn("heap accepted a misaligned deallocation pointer", heap)
 
     def test_beta4_wallpaper_uses_optimized_bilinear_interpolation(self) -> None:
         desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
@@ -436,13 +466,13 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("+HHMM|-HHMM", main)
         self.assertIn("TIMEZONE +0300", readme)
 
-    def test_version_metadata_is_consistent_for_release_026(self) -> None:
+    def test_version_metadata_is_consistent_for_release_027(self) -> None:
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         package = (ROOT / "package_release.py").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.6"', cargo)
-        self.assertIn('VERSION = "0.2.6"', package)
-        self.assertIn("Current version: `0.2.6`", readme)
+        self.assertIn('version = "0.2.7"', cargo)
+        self.assertIn('VERSION = "0.2.7"', package)
+        self.assertIn("Current version: `0.2.7`", readme)
 
     def test_only_core_markdown_docs_remain_in_source_tree(self) -> None:
         # setup.py downloads third-party tools into generated build/ and tools/
@@ -543,7 +573,7 @@ class RepositoryShapeTests(unittest.TestCase):
     def test_sysinfo_keeps_neofetch_style_and_health_dashboard(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn('sysinfo_row(console, "XX              XX", "XAVIEROS 0.2.6")', main)
+        self.assertIn('sysinfo_row(console, "XX              XX", "XAVIEROS 0.2.7")', main)
         show_start = main.index("fn show_sysinfo(")
         show_end = main.index("fn ", show_start + 3)
         show = main[show_start:show_end]
@@ -586,7 +616,8 @@ class RepositoryShapeTests(unittest.TestCase):
         uptime = show.index('write_uptime(console); console.write_line("");')
         display = show.index('console.write("DISPLAY: ")')
         self.assertLess(uptime, display)
-        self.assertIn('VERSION: 0.2.6', main)
+        self.assertIn('VERSION: 0.2.7', main)
+        self.assertIn('RENDERER V3: AA + GLASS + DIRTY TILES', main)
 
     def test_fsck_scans_without_writing(self) -> None:
         diskfs = (ROOT / "src" / "diskfs.rs").read_text(encoding="utf-8")
@@ -664,8 +695,8 @@ class RepositoryShapeTests(unittest.TestCase):
         run = (ROOT / "run.py").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn('"-rtc", "base=utc"', run)
-        self.assertIn('version = "0.2.6"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertIn('VERSION = "0.2.6"', (ROOT / "package_release.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.2.7"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertIn('VERSION = "0.2.7"', (ROOT / "package_release.py").read_text(encoding="utf-8"))
         self.assertIn("DHCP client", readme)
         self.assertIn("UDP NTP client", readme)
 
@@ -718,9 +749,9 @@ class RepositoryShapeTests(unittest.TestCase):
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn("HTTPGET", readme)
         self.assertIn("NETSTAT", readme)
-        self.assertIn("Current version: `0.2.6`", readme)
-        self.assertIn('VERSION = "0.2.6"', release)
-        self.assertIn('version = "0.2.6"', cargo)
+        self.assertIn("Current version: `0.2.7`", readme)
+        self.assertIn('VERSION = "0.2.7"', release)
+        self.assertIn('version = "0.2.7"', cargo)
 
 
     def test_relative_redirect_path_uses_byte_slice_for_request_buffer(self) -> None:
@@ -823,8 +854,13 @@ class RepositoryShapeTests(unittest.TestCase):
         end = desktop.index("fn save_window_backdrop(", start)
         render_window = desktop[start:end]
         self.assertIn("draw_app_window", render_window)
-        self.assertNotIn("restore_window_backdrop", render_window)
-        self.assertNotIn("save_window_backdrop", render_window)
+        restore = render_window.index("restore_window_backdrop(fb)")
+        save = render_window.index("save_window_backdrop(fb)")
+        blur = render_window.index("graphics::blur_rect", save)
+        draw = render_window.index("draw_app_window", blur)
+        self.assertLess(restore, save)
+        self.assertLess(save, blur)
+        self.assertLess(blur, draw)
 
     def test_system_menu_redraw_is_scoped_to_its_cached_overlay(self) -> None:
         desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
@@ -1004,7 +1040,7 @@ class RepositoryShapeTests(unittest.TestCase):
     def test_v025_documentation_states_kernel_limitations(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("Current version: `0.2.6`", readme)
+        self.assertIn("Current version: `0.2.7`", readme)
         self.assertIn("Kernel threads", readme)
         self.assertIn("CPU-bound thread that never yields can stall other threads", readme)
         self.assertIn("## 0.2.4 — Kernel Foundations", changelog)
@@ -1104,12 +1140,12 @@ class RepositoryShapeTests(unittest.TestCase):
     def test_v025_release_notes_are_current_release_only_and_changelog_is_cumulative(self) -> None:
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertTrue(changelog.startswith("# Changelog\n\n## 0.2.6 — Networking & Interrupts Update"))
+        self.assertTrue(changelog.startswith("# Changelog\n\n## 0.2.7 — Renderer V3 & Heap Hardening Update"))
         self.assertIn("## 0.2.4 — Kernel Foundations", changelog)
         self.assertIn("Release Notes describe only the current release", readme)
 
 
-    def test_v026_rust_build_fixes_for_apic_casts_and_virtio_net_mmio(self) -> None:
+    def test_v027_rust_build_fixes_for_apic_casts_and_virtio_net_mmio(self) -> None:
         apic = (ROOT / "src" / "apic.rs").read_text(encoding="utf-8")
         virtio = (ROOT / "src" / "virtio_net.rs").read_text(encoding="utf-8")
         self.assertIn("(unsafe { read_volatile(rsdp.add(20).cast::<u32>()) }) as usize", apic)
@@ -1119,7 +1155,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("mmio_write_u16(rx_notify, 0, 0)", virtio)
         self.assertNotIn("mmio_write_u16(rx_notify, 0);", virtio)
 
-    def test_v026_virtio_network_state_uses_spinlock_not_mutable_static_references(self) -> None:
+    def test_v027_virtio_network_state_uses_spinlock_not_mutable_static_references(self) -> None:
         virtio = (ROOT / "src" / "virtio_net.rs").read_text(encoding="utf-8")
         self.assertIn("use crate::sync::SpinLock;", virtio)
         self.assertIn("static STATE: SpinLock<DriverState>", virtio)
@@ -1127,7 +1163,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertNotIn("&mut STATE", virtio)
         self.assertIn("let mut state = STATE.lock();", virtio)
 
-    def test_v026_virtio_tx_releases_irq_safe_state_lock_before_device_poll(self) -> None:
+    def test_v027_virtio_tx_releases_irq_safe_state_lock_before_device_poll(self) -> None:
         driver = (ROOT / "src" / "virtio_net.rs").read_text(encoding="utf-8")
         tx = driver.split("pub fn transmit_frame", 1)[1].split("pub fn receive_frame", 1)[0]
         self.assertIn("let mut state = STATE.lock();", tx)
@@ -1135,7 +1171,7 @@ class RepositoryShapeTests(unittest.TestCase):
         notify = tx.index("write_volatile(tx_notify as *mut u16, 1)")
         self.assertLess(notify, tx.index("let mut spins = 0usize;", notify))
 
-    def test_v026_virtio_network_modern_transport_and_generic_stack(self) -> None:
+    def test_v027_virtio_network_modern_transport_and_generic_stack(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         net = (ROOT / "src" / "net.rs").read_text(encoding="utf-8")
         driver = (ROOT / "src" / "virtio_net.rs").read_text(encoding="utf-8")
@@ -1151,7 +1187,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("--e1000-net", launcher)
         self.assertIn("virtio-net-pci", launcher)
 
-    def test_v026_acpi_apic_routes_are_validated_before_enable_and_pic_fallback_remains(self) -> None:
+    def test_v027_acpi_apic_routes_are_validated_before_enable_and_pic_fallback_remains(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         apic = (ROOT / "src" / "apic.rs").read_text(encoding="utf-8")
         interrupts = (ROOT / "src" / "interrupts.rs").read_text(encoding="utf-8")
@@ -1167,7 +1203,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("LEGACY PIC + PIT", interrupts)
         self.assertIn('drivers::DriverState::Unsupported', main)
 
-    def test_v026_limine_base_revision4_maps_acpi_and_uses_rsdp_hhdm_pointer_once(self) -> None:
+    def test_v027_limine_base_revision4_maps_acpi_and_uses_rsdp_hhdm_pointer_once(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         apic = (ROOT / "src" / "apic.rs").read_text(encoding="utf-8")
         memory = (ROOT / "src" / "memory.rs").read_text(encoding="utf-8")
@@ -1180,7 +1216,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("pub fn hhdm_virtual_to_physical(virtual_address: u64)", memory)
         self.assertIn("ACPI reclaimable/NVS tables", apic)
 
-    def test_v026_static_driver_registry_exposes_real_backend_states(self) -> None:
+    def test_v027_static_driver_registry_exposes_real_backend_states(self) -> None:
         registry = (ROOT / "src" / "drivers" / "mod.rs").read_text(encoding="utf-8")
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         self.assertIn("pub enum DriverState", registry)
@@ -1193,7 +1229,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn('drivers::set_state("VIRTIO NETWORK", drivers::DriverState::Active)', main)
         self.assertIn('console.write_line("REGISTRY IS STATIC: NO HOTPLUG, MODULE LOADER OR DRIVER UNLOAD.")', main)
 
-    def test_v026_deferred_io_is_bounded_and_idle_serviced_not_misrepresented_as_dma_async(self) -> None:
+    def test_v027_deferred_io_is_bounded_and_idle_serviced_not_misrepresented_as_dma_async(self) -> None:
         io = (ROOT / "src" / "async_io.rs").read_text(encoding="utf-8")
         interrupts = (ROOT / "src" / "interrupts.rs").read_text(encoding="utf-8")
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
@@ -1208,7 +1244,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn('"IOPOLL" => command_async_poll', main)
         self.assertIn("DEVICE TRANSACTIONS STILL USE SYNCHRONOUS POLLING", main)
 
-    def test_v026_network_and_interrupt_monitors_are_desktop_apps(self) -> None:
+    def test_v027_network_and_interrupt_monitors_are_desktop_apps(self) -> None:
         desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         self.assertIn("const APP_NETMON: usize = 7", desktop)
@@ -1223,7 +1259,7 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn('"IRQSTAT" => show_irq_stats(console)', main)
         self.assertIn('"APICINFO" => show_apic_info(console)', main)
 
-    def test_v026_dhcp_is_deferred_until_after_first_desktop_frame(self) -> None:
+    def test_v027_dhcp_is_deferred_until_after_first_desktop_frame(self) -> None:
         main = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
         desktop = (ROOT / "src" / "desktop.rs").read_text(encoding="utf-8")
         startup_network = main.split('drivers::set_state("VIRTIO NETWORK", drivers::DriverState::Initializing)', 1)[1]
@@ -1236,17 +1272,19 @@ class RepositoryShapeTests(unittest.TestCase):
         self.assertIn("interrupts::enable_interrupts();", run_body[:first_present])
         self.assertIn("Desktop first frame presented. Requesting DHCP lease...", run_body)
 
-    def test_v026_release_metadata_and_current_only_release_notes(self) -> None:
+    def test_v027_release_metadata_and_current_only_release_notes(self) -> None:
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         package = (ROOT / "package_release.py").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         readme_ru = (ROOT / "README.ru.md").read_text(encoding="utf-8")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.6"', cargo)
-        self.assertIn('VERSION = "0.2.6"', package)
-        self.assertIn("Current version: `0.2.6`", readme)
-        self.assertIn("Текущая версия: `0.2.6`", readme_ru)
-        self.assertTrue(changelog.startswith("# Changelog\n\n## 0.2.6 — Networking & Interrupts Update"))
+        self.assertIn('version = "0.2.7"', cargo)
+        self.assertIn('VERSION = "0.2.7"', package)
+        self.assertIn("Current version: `0.2.7`", readme)
+        self.assertIn("Текущая версия: `0.2.7`", readme_ru)
+        self.assertIn("Status-0.2.7%20Pre--release", readme)
+        self.assertIn("Status-0.2.7%20Pre--release", readme_ru)
+        self.assertTrue(changelog.startswith("# Changelog\n\n## 0.2.7 — Renderer V3 & Heap Hardening Update"))
         self.assertIn("## 0.2.5 — Graphics & Hardware Update", changelog)
         self.assertIn("Release Notes describe only the current release", readme)
 

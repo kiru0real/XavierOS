@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const HEAP_BYTES: usize = 1024 * 1024;
 const HEAP_PAGES: usize = HEAP_BYTES / 4096;
+const ALLOCATION_COOKIE: usize = 0x5841_5649_4552_4845usize;
 
 #[repr(C)]
 struct FreeBlock {
@@ -18,11 +19,15 @@ struct FreeBlock {
     next: *mut FreeBlock,
 }
 
+const MAX_FREE_BLOCKS: usize = HEAP_BYTES / size_of::<FreeBlock>();
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AllocationHeader {
     start: usize,
     size: usize,
+    payload: usize,
+    cookie: usize,
 }
 
 struct KernelHeap {
@@ -63,9 +68,13 @@ impl KernelHeap {
         let heap_base = self.base.load(Ordering::Acquire);
         let heap_end = self.end.load(Ordering::Acquire);
         let mut link = self.head.get();
+        let mut previous_end = heap_base;
 
+        let mut visited = 0usize;
         unsafe {
             while !(*link).is_null() {
+                if visited >= MAX_FREE_BLOCKS { return null_mut(); }
+                visited += 1;
                 let block = *link;
                 let start = block as usize;
                 let block_header_end = match start.checked_add(size_of::<FreeBlock>()) {
@@ -73,6 +82,7 @@ impl KernelHeap {
                     None => return null_mut(),
                 };
                 if start < heap_base
+                    || start < previous_end
                     || start % align_of::<FreeBlock>() != 0
                     || block_header_end > heap_end
                 {
@@ -92,26 +102,32 @@ impl KernelHeap {
                     None => return null_mut(),
                 };
                 if payload_end > end {
+                    previous_end = end;
                     link = &mut (*block).next;
                     continue;
                 }
 
-                let aligned_end = align_up(payload_end, align_of::<FreeBlock>()).unwrap_or(end);
+                let Some(aligned_end) = align_up(payload_end, align_of::<FreeBlock>()) else {
+                    return null_mut();
+                };
                 let can_split = aligned_end <= end && end - aligned_end >= size_of::<FreeBlock>();
-                let used_size;
+                let used_size = if can_split { aligned_end - start } else { end - start };
                 if can_split {
                     let remainder = aligned_end as *mut FreeBlock;
                     (*remainder).size = end - aligned_end;
                     (*remainder).next = (*block).next;
                     *link = remainder;
-                    used_size = aligned_end - start;
                 } else {
                     *link = (*block).next;
-                    used_size = end - start;
                 }
 
                 let header_ptr = (payload - header_size) as *mut AllocationHeader;
-                header_ptr.write(AllocationHeader { start, size: used_size });
+                header_ptr.write(AllocationHeader {
+                    start,
+                    size: used_size,
+                    payload,
+                    cookie: allocation_cookie(start, used_size, payload, header_ptr as usize),
+                });
                 return payload as *mut u8;
             }
         }
@@ -126,21 +142,29 @@ impl KernelHeap {
         let end = self.end.load(Ordering::Acquire);
         let user = ptr as usize;
         let header_size = size_of::<AllocationHeader>();
-        if base == 0 || end <= base || user < base.saturating_add(header_size) || user >= end {
+        if base == 0 || end <= base
+            || user < base.saturating_add(header_size)
+            || user >= end
+            || user % align_of::<AllocationHeader>() != 0
+        {
             return;
         }
 
         let _guard = self.lock.lock();
-        let header_ptr = (user - header_size) as *const AllocationHeader;
+        let header_address = user - header_size;
+        let header_ptr = header_address as *const AllocationHeader;
+        // The range/alignment checks above keep this read inside the heap and correctly aligned.
         let header = unsafe { header_ptr.read() };
         let Some(allocation_end) = header.start.checked_add(header.size) else { return; };
         let Some(payload_floor) = header.start.checked_add(header_size) else { return; };
         if header.start < base
             || header.start % align_of::<FreeBlock>() != 0
-            || header.size < size_of::<FreeBlock>()
+            || header.size < header_size
             || allocation_end > end
             || payload_floor > user
             || user >= allocation_end
+            || header.payload != user
+            || header.cookie != allocation_cookie(header.start, header.size, user, header_address)
         {
             return;
         }
@@ -150,7 +174,10 @@ impl KernelHeap {
         // forged pointer supplied by a damaged allocation header.
         unsafe {
             let mut scan = *self.head.get();
+            let mut scan_steps = 0usize;
             while !scan.is_null() {
+                if scan_steps >= MAX_FREE_BLOCKS { return; }
+                scan_steps += 1;
                 let free_start = scan as usize;
                 if free_start < base
                     || free_start % align_of::<FreeBlock>() != 0
@@ -175,7 +202,10 @@ impl KernelHeap {
 
             let mut previous: *mut FreeBlock = null_mut();
             let mut current = *self.head.get();
+            let mut insert_steps = 0usize;
             while !current.is_null() && (current as usize) < header.start {
+                if insert_steps >= MAX_FREE_BLOCKS { return; }
+                insert_steps += 1;
                 previous = current;
                 current = (*current).next;
             }
@@ -208,21 +238,28 @@ impl KernelHeap {
         let mut free_bytes = 0usize;
         let base = self.base.load(Ordering::Acquire);
         let end = self.end.load(Ordering::Acquire);
+        let mut previous_end = base;
+        let mut visited = 0usize;
         unsafe {
             let mut block = *self.head.get();
             while !block.is_null() {
+                if visited >= MAX_FREE_BLOCKS { return None; }
+                visited += 1;
                 let start = block as usize;
                 if start < base
+                    || start < previous_end
                     || start % align_of::<FreeBlock>() != 0
                     || start.checked_add(size_of::<FreeBlock>()).map_or(true, |v| v > end)
                 {
                     return None;
                 }
                 let size = (*block).size;
-                if size < size_of::<FreeBlock>() || start.checked_add(size).map_or(true, |v| v > end) {
+                let block_end = start.checked_add(size)?;
+                if size < size_of::<FreeBlock>() || block_end > end {
                     return None;
                 }
                 free_bytes = free_bytes.checked_add(size)?;
+                previous_end = block_end;
                 block = (*block).next;
             }
         }
@@ -328,8 +365,13 @@ pub fn self_test() -> Result<(), &'static str> {
     }
     let data_valid = unsafe { *a == 0xA5 && *a.add(layout_a.size() - 1) == 0xA5
         && *b == 0x5A && *b.add(layout_b.size() - 1) == 0x5A };
+    let used_before_invalid_free = stats().ok_or("heap statistics are unavailable before invalid-free probe")?.free_bytes;
+    unsafe { HEAP.deallocate(a.add(1)); }
+    let used_after_invalid_free = stats().ok_or("heap statistics are unavailable after invalid-free probe")?.free_bytes;
     unsafe {
         HEAP.dealloc(b, layout_b);
+        HEAP.dealloc(a, layout_a);
+        // A duplicate free must be rejected without inserting an overlapping free block.
         HEAP.dealloc(a, layout_a);
     }
     let after = stats().ok_or("kernel heap statistics are unavailable after test")?.free_bytes;
@@ -339,10 +381,21 @@ pub fn self_test() -> Result<(), &'static str> {
     if !data_valid {
         return Err("heap allocation data verification failed");
     }
+    if used_before_invalid_free != used_after_invalid_free {
+        return Err("heap accepted a misaligned deallocation pointer");
+    }
     if before != after {
         return Err("heap free-list size did not recover after allocate/free test");
     }
     Ok(())
+}
+
+fn allocation_cookie(start: usize, size: usize, payload: usize, header: usize) -> usize {
+    ALLOCATION_COOKIE
+        ^ start.rotate_left(11)
+        ^ size.rotate_right(7)
+        ^ payload.rotate_left(17)
+        ^ header.rotate_right(3)
 }
 
 fn align_up(value: usize, align: usize) -> Option<usize> {
